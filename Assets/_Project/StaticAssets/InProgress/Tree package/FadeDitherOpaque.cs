@@ -22,9 +22,12 @@ public class FadeDitherOpaque : MonoBehaviour
     private bool _fadeActive;
     private FeatureEntity _resource;
 
+    private static readonly int FadeOutPropId = Shader.PropertyToID("_FadeOut");
+    private static readonly int InPlayModePropId = Shader.PropertyToID("_InPlayMode");
+
     public float trunkColliderScale = 0.33f;
 
-    private float CurrentFade => block.GetFloat("_FadeOut");
+    private float CurrentFade => block.GetFloat(FadeOutPropId);
     private float FadeTarget => _hiddenByHotkey || (!_beingChopped && !_fallVisibilityOverride && (_hiddenByCollider || _hiddenByTrunk)) ? 0f : 1f;
 
     private Collider _resourceCollider;
@@ -35,14 +38,11 @@ public class FadeDitherOpaque : MonoBehaviour
     void Start()
     {
         block = new MaterialPropertyBlock();
-        block.SetFloat("_FadeOut", 1);
-        block.SetFloat("_InPlayMode", 1);
+        block.SetFloat(FadeOutPropId, 1);
+        block.SetFloat(InPlayModePropId, 1);
         renderer = GetComponentInParent<Renderer>(true);
         renderer.SetPropertyBlock(block);
 
-        // Peer trunks can have different collider states. Propagating between them creates a recursive update cycle.
-        _branchColliders = transform.parent.GetComponentsInChildren<FadeDitherOpaque>(true)
-            .Where(fdo => fdo != this && !fdo.isTrunk).ToArray();
         _lodGroup = transform.GetComponentInParent<FadeDitherOpaqueLOD>();
         _resource = GetComponentInParent<FeatureEntity>();
         _initialized = true;
@@ -50,6 +50,10 @@ public class FadeDitherOpaque : MonoBehaviour
 
         if (isTrunk)
         {
+            // Peer trunks can have different collider states. Propagating between them creates a recursive update cycle.
+            _branchColliders = transform.parent.GetComponentsInChildren<FadeDitherOpaque>(true)
+                .Where(fdo => fdo != this && !fdo.isTrunk).ToArray();
+
             Transform treeRoot = null;
             if (_resource != null)
             {
@@ -97,6 +101,38 @@ public class FadeDitherOpaque : MonoBehaviour
             TreeTopVisibility.Unregister(this);
             StopAllCoroutines();
             Fading = null;
+
+            bool wasHiddenByCollider = _hiddenByCollider;
+            bool wasHiddenByHotkey = _hiddenByHotkey;
+
+            _hiddenByCollider = false;
+            _hiddenByTrunk = false;
+            _fallVisibilityOverride = false;
+            _hiddenByHotkey = false;
+            _beingChopped = false;
+
+            if (wasHiddenByHotkey && _resourceCollider != null)
+            {
+                _resourceCollider.enabled = true;
+            }
+
+            if (isTrunk && wasHiddenByCollider && _resourceCollider != null)
+            {
+                var localScale = _resourceCollider.transform.localScale;
+                localScale.y = _resourceColliderScaleAndOffset.x;
+                _resourceCollider.transform.localScale = localScale;
+
+                var localPos = _resourceCollider.transform.localPosition;
+                localPos.y = _resourceColliderScaleAndOffset.y;
+                _resourceCollider.transform.localPosition = localPos;
+            }
+
+            if (renderer != null && block != null)
+            {
+                block.SetFloat(FadeOutPropId, 1f);
+                renderer.SetPropertyBlock(block);
+            }
+
             if (_fadeActive)
             {
                 _fadeActive = false;
@@ -127,7 +163,7 @@ public class FadeDitherOpaque : MonoBehaviour
         _fallVisibilityOverride = visible;
         if (visible && _initialized && !_hiddenByHotkey && CurrentFade < 1f)
         {
-            block.SetFloat("_FadeOut", 1f);
+            block.SetFloat(FadeOutPropId, 1f);
             renderer.SetPropertyBlock(block);
         }
 
@@ -229,7 +265,7 @@ public class FadeDitherOpaque : MonoBehaviour
             {
                 fadeDither = FadeTarget;
             }
-            block.SetFloat("_FadeOut", fadeDither);
+            block.SetFloat(FadeOutPropId, fadeDither);
             renderer.SetPropertyBlock(block);
             yield return null;
         }
