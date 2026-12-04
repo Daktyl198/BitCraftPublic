@@ -287,15 +287,32 @@ namespace BitCraft
             Shader.SetGlobalTexture(_hexTerrainTextureMap, _hexTerrainData.LayersMap);
         }
 
+        private System.Action _pendingWaterMeshFinished;
+
         private void BuildWaterMesh(System.Action onFinished = null)
         {
+            if (onFinished != null)
+            {
+                _pendingWaterMeshFinished += onFinished;
+            }
+
             _waterMeshBuilder.CreateMesh(mesh =>
             {
+                if (this == null || _waterMeshFilter == null)
+                {
+                    Destroy(mesh);
+                    _pendingWaterMeshFinished = null;
+                    return;
+                }
+
                 mesh.name = "WaterMesh";
 
                 Destroy(_waterMeshFilter.sharedMesh);
                 _waterMeshFilter.sharedMesh = mesh;
-                onFinished?.Invoke();
+
+                var callbacks = _pendingWaterMeshFinished;
+                _pendingWaterMeshFinished = null;
+                callbacks?.Invoke();
             }, _radius);
         }
 

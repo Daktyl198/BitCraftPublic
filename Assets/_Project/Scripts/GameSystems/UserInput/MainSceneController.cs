@@ -359,18 +359,50 @@ public class MainSceneController : MonoBehaviour
         return Physics.Raycast(inputRay, out hit, raycastDistance, layer);
     }
 
+    private const int MaxPlayerActionRaycastHits = 128;
+    private readonly RaycastHit[] _playerActionRaycastHits = new RaycastHit[MaxPlayerActionRaycastHits];
+    private readonly Dictionary<ulong, (IEntity entity, RaycastHit hit)> _nearestEntityHits = new();
+    private readonly List<(IEntity entity, RaycastHit hit)> _entityRaycastResults = new();
+    private static readonly Comparison<(IEntity entity, RaycastHit hit)> EntityHitComparison = (a, b) =>
+    {
+        var distCmp = a.hit.distance.CompareTo(b.hit.distance);
+        return distCmp != 0 ? distCmp : a.entity.EntityId.CompareTo(b.entity.EntityId);
+    };
+
     public List<(IEntity entity, RaycastHit hit)> RaycastEntitiesForPlayerAction(Ray inputRay, int layer, float raycastDistance)
     {
         // Retain each entity's nearest collider, then show the nearest entities first.
-        return Physics.RaycastAll(inputRay, raycastDistance, layer)
-            .Where(hit => hit.collider != null)
-            .Select(hit => (entity: hit.collider.GetComponentInParent<IEntity>(), hit))
-            .Where(candidate => candidate.entity != null && candidate.entity.EntityId != 0)
-            .GroupBy(candidate => candidate.entity.EntityId)
-            .Select(group => group.OrderBy(candidate => candidate.hit.distance).First())
-            .OrderBy(candidate => candidate.hit.distance)
-            .ThenBy(candidate => candidate.entity.EntityId)
-            .ToList();
+        _nearestEntityHits.Clear();
+        _entityRaycastResults.Clear();
+
+        var hitCount = Physics.RaycastNonAlloc(inputRay, _playerActionRaycastHits, raycastDistance, layer);
+        for (var i = 0; i < hitCount; i++)
+        {
+            var hit = _playerActionRaycastHits[i];
+            if (hit.collider == null)
+            {
+                continue;
+            }
+
+            var entity = hit.collider.GetComponentInParent<IEntity>();
+            if (entity == null || entity.EntityId == 0)
+            {
+                continue;
+            }
+
+            if (!_nearestEntityHits.TryGetValue(entity.EntityId, out var existing) || hit.distance < existing.hit.distance)
+            {
+                _nearestEntityHits[entity.EntityId] = (entity, hit);
+            }
+        }
+
+        foreach (var candidate in _nearestEntityHits.Values)
+        {
+            _entityRaycastResults.Add(candidate);
+        }
+
+        _entityRaycastResults.Sort(EntityHitComparison);
+        return _entityRaycastResults;
     }
 
     public void ReInit()

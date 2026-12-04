@@ -149,6 +149,42 @@ public class MouseHover : MonoBehaviour
 
         OutlineManager.OutlineMode outlineMode = OutlineManager.OutlineMode.Green;
 
+        bool previousCombatMode = CombatMode;
+        CombatMode = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+
+        // Update larger colliders while changing CombatMode
+        if (CombatMode != previousCombatMode)
+        {
+            var enemies = MainSceneController.Shared.VisibleEntityManager.Enemies;
+            foreach (var enemy in enemies.Values)
+            {
+                enemy.EnableAttackModeCollider(CombatMode);
+            }
+        }
+
+        ulong lastHighlightedClaim = HighlightedClaim;
+        HighlightedClaim = 0;
+
+        HoveredHitPoint = null;
+
+        bool pointerOverUi = RishInput.HasPointerOver();
+        if (pointerOverUi && !MainSceneController.Shared.BuildMode)
+        {
+            if (lastHighlightedClaim != 0)
+            {
+                BorderRenderer.DecrementBorderVisibilityCounter(lastHighlightedClaim);
+            }
+
+            if (_newCursorType != CursorType.Normal)
+            {
+                _newCursorType = CursorType.Normal;
+                DynamicCursor.Set(_newCursorType);
+            }
+
+            OutlineManager.SetOutline(outlineMode, _outlines);
+            return;
+        }
+
         Ray inputRay = _camera.ScreenPointToRay(Input.mousePosition);
 
         bool groundHit = MainSceneController.Shared.Raycast(inputRay, out var raycastResult);
@@ -168,8 +204,6 @@ public class MouseHover : MonoBehaviour
         // Debug.DrawLine(inputRay.origin, inputRay.origin + inputRay.direction * raycastResult.DistanceToHitSeabed, Color.magenta);
         // Debug.DrawLine(inputRay.origin, inputRay.origin + inputRay.direction * raycastResult.DistanceToHit, Color.cyan);
 
-        HoveredHitPoint = null;
-
         var entityHits = MainSceneController.Shared.RaycastEntitiesForPlayerAction(inputRay, _raycastLayer, raycastDistance);
         if (entityHits.Count > 0)
         {
@@ -186,26 +220,10 @@ public class MouseHover : MonoBehaviour
         // Update cursor based on highlighted entity type
         CursorType cursorType = _newCursorType;
 
-        bool previousCombatMode = CombatMode;
-        CombatMode = Input.GetKey(KeyCode.LeftControl) || Input.GetKeyDown(KeyCode.RightControl);
-
-        // Update larger colliders while changing CombatMode
-        if (CombatMode != previousCombatMode)
-        {
-            var enemies = MainSceneController.Shared.VisibleEntityManager.Enemies;
-            foreach (var enemy in enemies.Values)
-            {
-                enemy.EnableAttackModeCollider(CombatMode);
-            }
-        }
-
-        ulong lastHighlightedClaim = HighlightedClaim;
-        HighlightedClaim = 0;
-
         for (int i = 0; i < 1; i++)
         {
             if (Player.Local.State.Incapacitated || /*BitCraftApp.Shared.IsShowingMap() ||*/ !groundHit ||
-                RishInput.HasPointerOver() || MainSceneController.Shared.BuildMode)
+                pointerOverUi || MainSceneController.Shared.BuildMode)
             {
                 cursorType = CursorType.Normal;
                 break;
@@ -721,13 +739,13 @@ public class MouseHover : MonoBehaviour
         entityId = 0;
 
         // Scan for enemies at the coordinates
-        var enemyEntity = MainSceneController.Shared.VisibleEntityManager.Enemies.Values.FirstOrDefault(e =>
-            GameState.CoordinatesFloat(e.EntityId).ParentSmallTile == coords);
-
-        if (enemyEntity != null)
+        foreach (var enemyEntity in MainSceneController.Shared.VisibleEntityManager.Enemies.Values)
         {
-            entityId = enemyEntity.EntityId;
-            return GetEnemyOutlineAndCursor(enemyEntity.EntityId, out cursorType, outlines, out outlineMode);
+            if (GameState.CoordinatesFloat(enemyEntity.EntityId).ParentSmallTile == coords)
+            {
+                entityId = enemyEntity.EntityId;
+                return GetEnemyOutlineAndCursor(enemyEntity.EntityId, out cursorType, outlines, out outlineMode);
+            }
         }
 
 
@@ -764,12 +782,13 @@ public class MouseHover : MonoBehaviour
         entityId = 0;
 
         // Scan for players at the coordinates
-        var playerEntity = MainSceneController.Shared.VisibleEntityManager.Players.Values.FirstOrDefault(e =>
-            GameState.CoordinatesFloat(e.EntityId).ParentSmallTile == coords && !Player.IsLocal(e.EntityId));
-        if (playerEntity != null)
+        foreach (var playerEntity in MainSceneController.Shared.VisibleEntityManager.Players.Values)
         {
-            entityId = playerEntity.EntityId;
-            return GetPlayerOutlineAndCursor(playerEntity.EntityId, out cursorType, outlines, out outlineMode);
+            if (GameState.CoordinatesFloat(playerEntity.EntityId).ParentSmallTile == coords && !Player.IsLocal(playerEntity.EntityId))
+            {
+                entityId = playerEntity.EntityId;
+                return GetPlayerOutlineAndCursor(playerEntity.EntityId, out cursorType, outlines, out outlineMode);
+            }
         }
 
 
@@ -801,12 +820,13 @@ public class MouseHover : MonoBehaviour
     {
         entityId = 0;
         // Scan for NPS's at the coordinates
-        var npcEntity = MainSceneController.Shared.VisibleEntityManager.Npcs.Values.FirstOrDefault(e =>
-            GameState.CoordinatesFloat(e.EntityId).ParentSmallTile == coords);
-        if (npcEntity != null)
+        foreach (var npcEntity in MainSceneController.Shared.VisibleEntityManager.Npcs.Values)
         {
-            entityId = npcEntity.EntityId;
-            return GetNpcOutlineAndCursor(npcEntity.EntityId, out cursorType, outlines, out outlineMode);
+            if (GameState.CoordinatesFloat(npcEntity.EntityId).ParentSmallTile == coords)
+            {
+                entityId = npcEntity.EntityId;
+                return GetNpcOutlineAndCursor(npcEntity.EntityId, out cursorType, outlines, out outlineMode);
+            }
         }
 
 

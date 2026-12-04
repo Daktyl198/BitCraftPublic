@@ -73,16 +73,33 @@ public class Zilean : MonoBehaviour
 
     public static void StopAggressiveRoutine(IEnumerator routine)
     {
-        for (var i = 0; i < routines.Count; i++)
+        if (routine == null)
         {
-            var r = routines[i];
-            if (r == routine)
+            return;
+        }
+
+        if (RemoveRoutineFromList(routines, routine))
+        {
+            return;
+        }
+
+        RemoveRoutineFromList(aggressiveRoutines, routine);
+    }
+
+    private static bool RemoveRoutineFromList(List<List<IEnumerator>> list, IEnumerator routine)
+    {
+        for (var i = 0; i < list.Count; i++)
+        {
+            var r = list[i];
+            if (r.Count > 0 && ReferenceEquals(r[0], routine))
             {
-                routines[i] = routines[routines.Count - 1];
-                routines.RemoveAt(routines.Count - 1);
-                break;
+                list[i] = list[list.Count - 1];
+                list.RemoveAt(list.Count - 1);
+                return true;
             }
         }
+
+        return false;
     }
 
     public static Coroutine StartRoutine(IEnumerator routine)
