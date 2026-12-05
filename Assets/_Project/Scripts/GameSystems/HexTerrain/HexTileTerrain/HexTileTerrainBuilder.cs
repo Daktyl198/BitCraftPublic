@@ -796,6 +796,7 @@ namespace BitCraft.Tools
                 MoveHexTileObject(pavement);
             }
 
+            _renderer.AddFloatingOriginOffset(offset);
             ScheduleGPUInstancerUpdate();
             return;
 

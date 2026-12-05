@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -16,6 +17,13 @@ namespace BitCraft.Tools
     /// </summary>
     public abstract class TerrainInstanceRenderer
     {
+        private static readonly Dictionary<Material, Material> InstancedMaterialBySource = new();
+        private static string _cachedRendererArg;
+        private static bool _hasParsedRendererArg;
+
+        /// <summary>Current floating-origin offset reported by <see cref="SetDistanceDensityOrigin"/>.</summary>
+        public static Vector3 DistanceDensityOriginOffset { get; private set; }
+
         public static TerrainInstanceRenderer Create(Object gpuInstancerPrefabManager)
         {
 #if GPU_INSTANCER
@@ -24,15 +32,83 @@ namespace BitCraft.Tools
                 return new GpuInstancerTerrainRenderer(manager);
             }
 #endif
-            return new BuiltinTerrainInstanceRenderer();
+            if (!Application.isPlaying)
+            {
+                return new BuiltinTerrainInstanceRenderer();
+            }
+
+            if (string.Equals(GetRendererCommandLineArg(), "builtin", StringComparison.OrdinalIgnoreCase))
+            {
+                return new BuiltinTerrainInstanceRenderer();
+            }
+
+            return new CellTerrainInstanceRenderer();
+        }
+
+        private static string GetRendererCommandLineArg()
+        {
+            if (_hasParsedRendererArg)
+            {
+                return _cachedRendererArg;
+            }
+
+            _hasParsedRendererArg = true;
+            const string prefix = "-terrainRenderer=";
+            var args = Environment.GetCommandLineArgs();
+            for (var i = 0; i < args.Length; i++)
+            {
+                var arg = args[i];
+                if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    _cachedRendererArg = arg.Substring(prefix.Length);
+                    break;
+                }
+            }
+
+            return _cachedRendererArg;
         }
 
         /// <summary>Floating origin offset that distance-density thinning measures from.</summary>
         public static void SetDistanceDensityOrigin(Vector3 offset)
         {
+            DistanceDensityOriginOffset = offset;
 #if GPU_INSTANCER
             GPUInstancerAPI.DistanceDensityOriginOffset = offset;
 #endif
+        }
+
+        internal static bool IsActiveBelowRoot(Transform t, Transform root)
+        {
+            for (; t != null && t != root; t = t.parent)
+            {
+                if (!t.gameObject.activeSelf)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        internal static Material GetInstancedMaterial(Material source)
+        {
+            if (source == null)
+            {
+                return null;
+            }
+
+            if (source.enableInstancing)
+            {
+                return source;
+            }
+
+            if (!InstancedMaterialBySource.TryGetValue(source, out var instanced) || instanced == null)
+            {
+                instanced = new Material(source) { name = source.name + " (Instanced)", enableInstancing = true };
+                InstancedMaterialBySource[source] = instanced;
+            }
+
+            return instanced;
         }
 
         /// <summary>Whether this prefab can be drawn by this renderer.</summary>
@@ -52,6 +128,9 @@ namespace BitCraft.Tools
 
         /// <summary>Only the first <paramref name="usedLength"/> entries of the prototype's matrix array can be occupied.</summary>
         public virtual void SetUsedLength(GameObject prefab, int usedLength) { }
+
+        /// <summary>Notifies the renderer that the builder shifted all existing matrices by <paramref name="offset"/> in XZ.</summary>
+        public virtual void AddFloatingOriginOffset(Vector3 offset) { }
 
         /// <summary>Thins instances with distance from the camera (x, y: near range, z, w: far range), keeping <paramref name="farFraction"/> of them far away.</summary>
         public virtual void SetDistanceDensity(GameObject prefab, Vector4 parameters, float farFraction) { }
@@ -181,7 +260,6 @@ namespace BitCraft.Tools
             public int UsedLength = int.MaxValue;
         }
 
-        private static readonly Dictionary<Material, Material> InstancedMaterialBySource = new();
         private static readonly Bounds WorldBounds = new(Vector3.zero, Vector3.one * 1_000_000f);
 
         private readonly Dictionary<GameObject, Prototype> _prototypes = new();
@@ -324,40 +402,6 @@ namespace BitCraft.Tools
             }
 
             return prototype;
-        }
-
-        private static bool IsActiveBelowRoot(Transform t, Transform root)
-        {
-            for (; t != null && t != root; t = t.parent)
-            {
-                if (!t.gameObject.activeSelf)
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
-        private static Material GetInstancedMaterial(Material source)
-        {
-            if (source == null)
-            {
-                return null;
-            }
-
-            if (source.enableInstancing)
-            {
-                return source;
-            }
-
-            if (!InstancedMaterialBySource.TryGetValue(source, out var instanced))
-            {
-                instanced = new Material(source) { name = source.name + " (Instanced)", enableInstancing = true };
-                InstancedMaterialBySource.Add(source, instanced);
-            }
-
-            return instanced;
         }
 
         private static void Recombine(Prototype prototype)
