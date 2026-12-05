@@ -677,6 +677,7 @@ namespace BitCraft.Tools
             {
                 if (matrixArray.HasResized)
                 {
+                    _renderer.SetUsedLength(prefab, matrixArray.UsedLength);
                     _renderer.Initialize(prefab, matrixArray.Items);
                     matrixArray.ResetChangeFlags();
                     continue;
@@ -686,6 +687,8 @@ namespace BitCraft.Tools
                 {
                     continue;
                 }
+
+                _renderer.SetUsedLength(prefab, matrixArray.UsedLength);
 
                 if (matrixArray.TryGetChangedRanges(changedRanges, out var rangeCount))
                 {

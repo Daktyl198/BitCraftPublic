@@ -11,6 +11,8 @@ namespace BitCraft
         public T[] Items => _items;
         public int Capacity => _items.Length;
         public int Count { get; private set; }
+        /// <summary>Number of leading slots that may contain items (highest occupied index + 1, or 0 when empty).</summary>
+        public int UsedLength => Count == 0 ? 0 : _highestOccupiedIndex + 1;
         public bool HasResized { get; private set; }
         public bool HasChanged { get; private set; }
 
@@ -134,6 +136,8 @@ namespace BitCraft
                 _highestOccupiedIndex = i;
                 return;
             }
+
+            _highestOccupiedIndex = 0;
         }
 
         private int ChangeTrackingBlockCount => (Capacity + ChangeTrackingBlockSize - 1) / ChangeTrackingBlockSize;

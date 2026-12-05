@@ -50,6 +50,9 @@ namespace BitCraft.Tools
         /// <summary>Called when only <paramref name="count"/> entries starting at <paramref name="start"/> changed.</summary>
         public virtual void UpdateMatrices(GameObject prefab, Matrix4x4[] matrices, int start, int count) => UpdateMatrices(prefab, matrices);
 
+        /// <summary>Only the first <paramref name="usedLength"/> entries of the prototype's matrix array can be occupied.</summary>
+        public virtual void SetUsedLength(GameObject prefab, int usedLength) { }
+
         /// <summary>Thins instances with distance from the camera (x, y: near range, z, w: far range), keeping <paramref name="farFraction"/> of them far away.</summary>
         public virtual void SetDistanceDensity(GameObject prefab, Vector4 parameters, float farFraction) { }
 
@@ -175,12 +178,14 @@ namespace BitCraft.Tools
         {
             public readonly List<DrawItem> Items = new();
             public Matrix4x4[] Matrices;
+            public int UsedLength = int.MaxValue;
         }
 
         private static readonly Dictionary<Material, Material> InstancedMaterialBySource = new();
         private static readonly Bounds WorldBounds = new(Vector3.zero, Vector3.one * 1_000_000f);
 
         private readonly Dictionary<GameObject, Prototype> _prototypes = new();
+        private readonly Dictionary<GameObject, int> _pendingUsedLength = new();
         private Driver _driver;
 
         public override bool IsValidPrototype(GameObject prefab) =>
@@ -198,12 +203,34 @@ namespace BitCraft.Tools
             if (!_prototypes.TryGetValue(prefab, out var prototype))
             {
                 prototype = BuildPrototype(prefab);
+                if (_pendingUsedLength.Remove(prefab, out var usedLength))
+                {
+                    prototype.UsedLength = usedLength;
+                }
+
                 _prototypes.Add(prefab, prototype);
             }
 
             prototype.Matrices = matrices;
             Recombine(prototype);
             EnsureDriver();
+        }
+
+        public override void SetUsedLength(GameObject prefab, int usedLength)
+        {
+            if (prefab == null)
+            {
+                return;
+            }
+
+            if (_prototypes.TryGetValue(prefab, out var prototype))
+            {
+                prototype.UsedLength = usedLength;
+            }
+            else
+            {
+                _pendingUsedLength[prefab] = usedLength;
+            }
         }
 
         public override void UpdateMatrices(GameObject prefab, Matrix4x4[] matrices)
@@ -219,11 +246,23 @@ namespace BitCraft.Tools
             }
         }
 
+        public override void UpdateMatrices(GameObject prefab, Matrix4x4[] matrices, int start, int count)
+        {
+            if (prefab == null || !_prototypes.TryGetValue(prefab, out var prototype) || prototype.Matrices != matrices)
+            {
+                UpdateMatrices(prefab, matrices);
+                return;
+            }
+
+            RecombineRange(prototype, start, count);
+        }
+
         public override void Release(GameObject prefab)
         {
             if (prefab != null)
             {
                 _prototypes.Remove(prefab);
+                _pendingUsedLength.Remove(prefab);
             }
         }
 
@@ -349,6 +388,29 @@ namespace BitCraft.Tools
             }
         }
 
+        private static void RecombineRange(Prototype prototype, int start, int count)
+        {
+            var source = prototype.Matrices;
+            if (source == null || count <= 0)
+            {
+                return;
+            }
+
+            var end = Mathf.Min(start + count, source.Length);
+            foreach (var item in prototype.Items)
+            {
+                if (item.IsIdentity)
+                {
+                    continue;
+                }
+
+                for (var i = start; i < end; i++)
+                {
+                    item.Combined[i] = source[i] * item.Local;
+                }
+            }
+        }
+
         private void Draw()
         {
             foreach (var prototype in _prototypes.Values)
@@ -361,9 +423,10 @@ namespace BitCraft.Tools
                 foreach (var item in prototype.Items)
                 {
                     var matrices = item.Combined;
-                    for (var start = 0; start < matrices.Length; start += MaxInstancesPerCall)
+                    var length = Mathf.Min(prototype.UsedLength, matrices.Length);
+                    for (var start = 0; start < length; start += MaxInstancesPerCall)
                     {
-                        var count = Mathf.Min(MaxInstancesPerCall, matrices.Length - start);
+                        var count = Mathf.Min(MaxInstancesPerCall, length - start);
                         Graphics.RenderMeshInstanced(item.Params, item.Mesh, item.SubMesh, matrices, count, start);
                     }
                 }
