@@ -74,37 +74,57 @@ namespace BitCraft.Tools
 
         public void CreateMesh(Action<Mesh> onComplete, int radius, HexTerrainData data = null)
         {
-            if (_renderRoutine == null)
-            {
-                _renderRoutine = Zilean.StartAggressiveRoutine(_CreateMesh(onComplete, radius, data));
-            }
-            else
+            if (_renderRoutine != null)
             {
                 Zilean.StopAggressiveRoutine(_renderRoutine);
-                _renderRoutine = Zilean.StartAggressiveRoutine(_CreateMesh(onComplete, radius, data));
+                ReleaseWorkingLists();
             }
+
+            _renderRoutine = Zilean.StartAggressiveRoutine(_CreateMesh(onComplete, radius, data));
         }
 
         private IEnumerator _CreateMesh(Action<Mesh> onComplete, int radius, HexTerrainData data = null)
         {
+            AcquireWorkingLists();
+            yield return Triangulate(radius, data);
+
             var mesh = new Mesh
             {
                 indexFormat = IndexFormat.UInt32
             };
 
-            Clear(mesh);
-            yield return Triangulate(radius, data);
             Apply(mesh);
             mesh.RecalculateNormals();
-            onComplete(mesh);
             _renderRoutine = null;
+            onComplete?.Invoke(mesh);
         }
 
-        private void Clear(Mesh mesh)
+        private void AcquireWorkingLists()
         {
             _vertices = ListPool<Vector3>.Get();
             _neighborPositions = ListPool<Vector4>.Get();
             _triangles = ListPool<int>.Get();
+        }
+
+        private void ReleaseWorkingLists()
+        {
+            if (_vertices != null)
+            {
+                ListPool<Vector3>.Add(_vertices);
+                _vertices = null;
+            }
+
+            if (_triangles != null)
+            {
+                ListPool<int>.Add(_triangles);
+                _triangles = null;
+            }
+
+            if (_neighborPositions != null)
+            {
+                ListPool<Vector4>.Add(_neighborPositions);
+                _neighborPositions = null;
+            }
         }
 
         private void Apply(Mesh mesh)
@@ -113,13 +133,9 @@ namespace BitCraft.Tools
             mesh.indexFormat = _vertices.Count <= ushort.MaxValue ? IndexFormat.UInt16 : IndexFormat.UInt32;
 
             mesh.SetVertices(_vertices);
-            ListPool<Vector3>.Add(_vertices);
-
             mesh.SetTriangles(_triangles, 0);
-            ListPool<int>.Add(_triangles);
-
             mesh.SetUVs(0, _neighborPositions);
-            ListPool<Vector4>.Add(_neighborPositions);
+            ReleaseWorkingLists();
         }
 
         public void AddQuad(TerrainQuad quad)

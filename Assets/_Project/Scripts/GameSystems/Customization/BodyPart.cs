@@ -65,6 +65,29 @@ public class BodyPart : AttachmentPart
         r.materials = materials;
     }
 
+    private static readonly Dictionary<(Material source, Color32 color), Material> SkinMaterialCache = new();
+
+    private static Material GetOrCreateTintedSkinMaterial(Material source, Color color)
+    {
+        if (source == null)
+        {
+            return null;
+        }
+
+        var key = (source, (Color32)color);
+        if (!SkinMaterialCache.TryGetValue(key, out var tinted) || tinted == null)
+        {
+            tinted = new Material(source)
+            {
+                name = $"{source.name} (CachedSkin)",
+                color = color,
+            };
+            SkinMaterialCache[key] = tinted;
+        }
+
+        return tinted;
+    }
+
     public void SetSkin(SkinnedMeshRenderer r, Material m, Color color)
     {
         if (!showsSkin)
@@ -78,22 +101,26 @@ public class BodyPart : AttachmentPart
             return;
         }
 
-        var materials = r.materials;
-        if (materials.Length == 0)
+        var sharedMaterials = r.sharedMaterials;
+        if (sharedMaterials.Length == 0)
         {
             Debug.LogError($"{name}: Cannot set skin because renderer has no materials.");
             return;
         }
 
-        if (materials.Length != mesh.subMeshCount)
+        if (sharedMaterials.Length != mesh.subMeshCount)
         {
-            Debug.LogError($"{name}: Expected {mesh.subMeshCount} renderer materials but found {materials.Length} when setting skin.");
+            Debug.LogError($"{name}: Expected {mesh.subMeshCount} renderer materials but found {sharedMaterials.Length} when setting skin.");
             return;
         }
 
-        materials[materials.Length - 1] = m;
-        r.materials = materials;
-        r.materials[r.materials.Length - 1].color = color;
+        var skinIndex = sharedMaterials.Length - 1;
+        var tintedSkin = GetOrCreateTintedSkinMaterial(m, color);
+        if (!ReferenceEquals(sharedMaterials[skinIndex], tintedSkin))
+        {
+            sharedMaterials[skinIndex] = tintedSkin;
+            r.sharedMaterials = sharedMaterials;
+        }
     }
 
     public void SetSkin(SkinnedMeshRenderer r, Material m, string color)
@@ -124,7 +151,7 @@ public class BodyPart : AttachmentPart
 
     public override void SetVariantColor(SkinnedMeshRenderer r, Color? color, Vector4? emission)
     {
-        if (IsIntentionallyHidden)
+        if (IsIntentionallyHidden || (!color.HasValue && !emission.HasValue))
         {
             return;
         }
@@ -147,7 +174,7 @@ public class BodyPart : AttachmentPart
             }
             if (emission.HasValue)
             {
-                materials[i].SetVector("Color_82c8396190e14e88be8b2ddb4f9e3b5e", emission.Value);
+                materials[i].SetVector(EmissionColorPropId, emission.Value);
             }
         }
     }
@@ -244,7 +271,7 @@ public class BodyPart : AttachmentPart
             return;
         }
 
-        var materials = r.materials;
+        var materials = r.sharedMaterials;
         var expectedRendererMaterialCount = clothingMaterials.Length + (showsSkin ? 1 : 0);
         if (materials.Length != expectedRendererMaterialCount)
         {
@@ -256,7 +283,7 @@ public class BodyPart : AttachmentPart
         {
             materials[i] = clothingMaterials[i];
         }
-        r.materials = materials;
+        r.sharedMaterials = materials;
     }
 
     private bool TryGetRuntimeClothingMaterials(SkinnedMeshRenderer r, out Material[] materials, out int clothingMaterialCount)

@@ -5,6 +5,7 @@ using BitCraft.Spacetime;
 using Sirenix.OdinInspector;
 using SpacetimeDB;
 using UnityEngine;
+using UnityEngine.Rendering.Universal;
 
 namespace BitCraft
 {
@@ -16,17 +17,51 @@ namespace BitCraft
         [SerializeField]
         private float fadeDuration = 1.0f;
 
+        [SerializeField]
+        private ScriptableRendererFeature[] vignetteFeatures;
+
         private static readonly int DamageVignettePropId = Shader.PropertyToID("_DamageVignette");
 
         private void Start()
         {
             SpacetimeService.OnConnect += OnConnect;
             Shader.SetGlobalFloat(DamageVignettePropId, 0.0f);
+            SetFeaturesActive(false);
+        }
+
+        private void OnDisable()
+        {
+            StopAllCoroutines();
+            Shader.SetGlobalFloat(DamageVignettePropId, 0.0f);
+            SetFeaturesActive(false);
         }
 
         private void OnDestroy()
         {
+            SpacetimeService.OnConnect -= OnConnect;
+            if (SpacetimeService.conn != null)
+            {
+                SpacetimeService.conn.Db.HealthState.OnUpdate -= OnHealthUpdate;
+            }
+
             Shader.SetGlobalFloat(DamageVignettePropId, 0.0f);
+            SetFeaturesActive(false);
+        }
+
+        private void SetFeaturesActive(bool active)
+        {
+            if (vignetteFeatures == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < vignetteFeatures.Length; i++)
+            {
+                if (vignetteFeatures[i] != null)
+                {
+                    vignetteFeatures[i].SetActive(active);
+                }
+            }
         }
 
         private void OnConnect(DbConnection connection, Identity identity, string arg3)
@@ -59,6 +94,7 @@ namespace BitCraft
 
         private IEnumerator DamageAnim()
         {
+            SetFeaturesActive(true);
             Shader.SetGlobalFloat(DamageVignettePropId, 1.0f);
 
             yield return new WaitForSeconds(persistDuration);
@@ -75,6 +111,7 @@ namespace BitCraft
             }
 
             Shader.SetGlobalFloat(DamageVignettePropId, 0.0f);
+            SetFeaturesActive(false);
         }
     }
 }

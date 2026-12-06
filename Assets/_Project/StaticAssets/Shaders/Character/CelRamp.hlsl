@@ -18,9 +18,9 @@ void ToonShading_float(
 
         // Shadow coord for main light
         #if SHADOWS_SCREEN
-            half4 shadowCoord = ComputeScreenPos(ClipSpacePos);
+            float4 shadowCoord = ComputeScreenPos(TransformWorldToHClip(WorldPos));
         #else
-            half4 shadowCoord = TransformWorldToShadowCoord(WorldPos);
+            float4 shadowCoord = TransformWorldToShadowCoord(WorldPos);
         #endif
 
         // Main (directional) light with/without cascaded shadows

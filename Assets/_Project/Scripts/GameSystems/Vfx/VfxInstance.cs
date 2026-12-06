@@ -369,6 +369,11 @@ namespace BitCraft.VFX
                 TrailInstances.RemoveSwapBack(this);
             }
             _releaseWhenDone = false;
+            _hasLifetime = false;
+            _timeRemaining = 0f;
+            _vfxGraphHasEmitted = false;
+            EmittingGameObject = null;
+            Unfollow();
         }
 
         private void SetParticleSystemsCustomSimulationSpace()
@@ -398,7 +403,10 @@ namespace BitCraft.VFX
             if (_releaseWhenDone)
             {
                 if (AllParticlesDone())
+                {
                     ReleaseImmediate();
+                    return;
+                }
             }
 
             if (_isFollowing)

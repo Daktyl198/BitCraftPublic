@@ -22,9 +22,15 @@ public class FadeDitherOpaque : MonoBehaviour
     private bool _fadeActive;
     private FeatureEntity _resource;
 
+    private static readonly int FadeOutPropId = Shader.PropertyToID("_FadeOut");
+
     public float trunkColliderScale = 0.33f;
 
-    private float CurrentFade => block.GetFloat("_FadeOut");
+    private float _currentFade = 1f;
+    private bool _hasPropertyBlock;
+    private bool _needsBlockWhenOpaque;
+
+    private float CurrentFade => _currentFade;
     private float FadeTarget => _hiddenByHotkey || (!_beingChopped && !_fallVisibilityOverride && (_hiddenByCollider || _hiddenByTrunk)) ? 0f : 1f;
 
     private Collider _resourceCollider;
@@ -32,17 +38,58 @@ public class FadeDitherOpaque : MonoBehaviour
 
     private FadeDitherOpaqueLOD _lodGroup;
 
+    private static bool MaterialNeedsOpaqueOverride(Renderer r)
+    {
+        if (r == null)
+        {
+            return false;
+        }
+
+        var mats = r.sharedMaterials;
+        for (int i = 0; i < mats.Length; i++)
+        {
+            var mat = mats[i];
+            if (mat != null && mat.HasProperty(FadeOutPropId) && mat.GetFloat(FadeOutPropId) < 0.999f)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void ApplyFade(float fade)
+    {
+        _currentFade = fade;
+        if (renderer == null)
+        {
+            return;
+        }
+
+        // Clearing the MaterialPropertyBlock when fully opaque restores URP SRP Batching for idle trees.
+        if (fade >= 1f && !_needsBlockWhenOpaque)
+        {
+            if (_hasPropertyBlock)
+            {
+                renderer.SetPropertyBlock(null);
+                _hasPropertyBlock = false;
+            }
+            return;
+        }
+
+        block ??= new MaterialPropertyBlock();
+        block.SetFloat(FadeOutPropId, fade);
+        renderer.SetPropertyBlock(block);
+        _hasPropertyBlock = true;
+    }
+
     void Start()
     {
-        block = new MaterialPropertyBlock();
-        block.SetFloat("_FadeOut", 1);
-        block.SetFloat("_InPlayMode", 1);
         renderer = GetComponentInParent<Renderer>(true);
-        renderer.SetPropertyBlock(block);
+        // Cached once in Start() (tree materials are not swapped at runtime).
+        _needsBlockWhenOpaque = MaterialNeedsOpaqueOverride(renderer);
+        ApplyFade(1f);
 
-        // Peer trunks can have different collider states. Propagating between them creates a recursive update cycle.
-        _branchColliders = transform.parent.GetComponentsInChildren<FadeDitherOpaque>(true)
-            .Where(fdo => fdo != this && !fdo.isTrunk).ToArray();
         _lodGroup = transform.GetComponentInParent<FadeDitherOpaqueLOD>();
         _resource = GetComponentInParent<FeatureEntity>();
         _initialized = true;
@@ -50,6 +97,10 @@ public class FadeDitherOpaque : MonoBehaviour
 
         if (isTrunk)
         {
+            // Peer trunks can have different collider states. Propagating between them creates a recursive update cycle.
+            _branchColliders = transform.parent.GetComponentsInChildren<FadeDitherOpaque>(true)
+                .Where(fdo => fdo != this && !fdo.isTrunk).ToArray();
+
             Transform treeRoot = null;
             if (_resource != null)
             {
@@ -97,6 +148,34 @@ public class FadeDitherOpaque : MonoBehaviour
             TreeTopVisibility.Unregister(this);
             StopAllCoroutines();
             Fading = null;
+
+            bool wasHiddenByCollider = _hiddenByCollider;
+            bool wasHiddenByHotkey = _hiddenByHotkey;
+
+            _hiddenByCollider = false;
+            _hiddenByTrunk = false;
+            _fallVisibilityOverride = false;
+            _hiddenByHotkey = false;
+            _beingChopped = false;
+
+            if (wasHiddenByHotkey && _resourceCollider != null)
+            {
+                _resourceCollider.enabled = true;
+            }
+
+            if (isTrunk && wasHiddenByCollider && _resourceCollider != null)
+            {
+                var localScale = _resourceCollider.transform.localScale;
+                localScale.y = _resourceColliderScaleAndOffset.x;
+                _resourceCollider.transform.localScale = localScale;
+
+                var localPos = _resourceCollider.transform.localPosition;
+                localPos.y = _resourceColliderScaleAndOffset.y;
+                _resourceCollider.transform.localPosition = localPos;
+            }
+
+            ApplyFade(1f);
+
             if (_fadeActive)
             {
                 _fadeActive = false;
@@ -127,8 +206,7 @@ public class FadeDitherOpaque : MonoBehaviour
         _fallVisibilityOverride = visible;
         if (visible && _initialized && !_hiddenByHotkey && CurrentFade < 1f)
         {
-            block.SetFloat("_FadeOut", 1f);
-            renderer.SetPropertyBlock(block);
+            ApplyFade(1f);
         }
 
         UpdateFade();
@@ -229,8 +307,7 @@ public class FadeDitherOpaque : MonoBehaviour
             {
                 fadeDither = FadeTarget;
             }
-            block.SetFloat("_FadeOut", fadeDither);
-            renderer.SetPropertyBlock(block);
+            ApplyFade(fadeDither);
             yield return null;
         }
         if (_fadeActive && FadeTarget >= 1f)

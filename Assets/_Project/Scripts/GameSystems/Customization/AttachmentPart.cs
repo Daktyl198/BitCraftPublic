@@ -14,6 +14,8 @@ public class AttachmentPart : ScriptableObject
         public Material[] clothingMaterials;
     }
 
+    protected static readonly int EmissionColorPropId = Shader.PropertyToID("Color_82c8396190e14e88be8b2ddb4f9e3b5e");
+
     public Mesh mesh;
     public ClothingMaterialVariant[] materialVariants;
 
@@ -46,25 +48,37 @@ public class AttachmentPart : ScriptableObject
 
     public virtual void SetVariantColor(SkinnedMeshRenderer r, Color? color, Vector4? emission)
     {
+        if (!color.HasValue && !emission.HasValue)
+        {
+            return;
+        }
+
+        var mat = r.material;
         if (color.HasValue)
         {
-            r.material.color = color.Value;
+            mat.color = color.Value;
         }
         if (emission.HasValue)
         {
-            r.material.SetVector("Color_82c8396190e14e88be8b2ddb4f9e3b5e", emission.Value);
+            mat.SetVector(EmissionColorPropId, emission.Value);
         }
     }
 
     public virtual void SetVariantColor(MeshRenderer r, Color? color, Vector4? emission)
     {
+        if (!color.HasValue && !emission.HasValue)
+        {
+            return;
+        }
+
+        var mat = r.material;
         if (color.HasValue)
         {
-            r.material.color = color.Value;
+            mat.color = color.Value;
         }
         if (emission.HasValue)
         {
-            r.material.SetVector("Color_82c8396190e14e88be8b2ddb4f9e3b5e", emission.Value);
+            mat.SetVector(EmissionColorPropId, emission.Value);
         }
     }
 

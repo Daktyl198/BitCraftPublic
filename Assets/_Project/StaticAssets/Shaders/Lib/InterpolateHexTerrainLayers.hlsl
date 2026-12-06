@@ -37,13 +37,7 @@ void interpolateHexTerrainLayers_float(
     out float4 albedo,
     out float3 normal) {
 
-    float3 neighbor1W;
-    float3 neighbor2W;
-    float3 neighbor3W;
-
-    interpolatedWeights(samplePosition, neighbor1W, neighbor2W, neighbor3W);
-
-    float2 offset1 = toOffset(neighbor1W.xy);
+    float2 offset1 = toOffset(positionToCoordinates(samplePosition));
     float2 uv1 = terrainMapUV(offset1, texelSize.xy);
     float layer1 = SAMPLE_TEXTURE2D_LOD(layerMap, s, float4(uv1, 0, 0), 0).r * terrainMapValid(offset1, texelSize.xy) * 255;
 
@@ -89,7 +83,7 @@ void interpolateHexTerrainLayers_float(
     // float noiseScale3 = parameterValue(textureParameters, s, paramsTexelSize, layer3, 5);
 
     // scale value is encoded as [0.1,0.2,...,10] -> [1, 2,...,100]
-    float2 texUV1 = samplePosition.xz / (10 / (scale1 / 100));
+    float2 texUV1 = samplePosition.xz * (scale1 * 0.001);
     // float2 texUV2 = samplePosition.xz / (10 / (scale2 / 100));
     // float2 texUV3 = samplePosition.xz / (10 / (scale3 / 100));
 

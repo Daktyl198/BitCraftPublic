@@ -6,6 +6,7 @@ using UnityEngine;
 public class BodyColor : MonoBehaviour
 {
     List<Material> matArray;
+    private readonly HashSet<Material> _ownedMaterials = new HashSet<Material>();
 
     public Color selectedColor;
 
@@ -31,15 +32,51 @@ public class BodyColor : MonoBehaviour
         UpdateCharacterColor();
     }
 
+    private static bool IsBodyColorMaterialName(string materialName)
+    {
+        return materialName == "Base_Body" ||
+               materialName == "Base_Body (Instance)" ||
+               materialName.StartsWith("Mask_") ||
+               materialName.StartsWith("mask_");
+    }
+
     void CacheMaterialArray()
     {
         matArray = new List<Material>();
         Renderer[] r_Array = GetComponentsInChildren<Renderer>();
         foreach (Renderer r in r_Array)
         {
-            foreach (Material m in r.materials)
+            Material[] shared = r.sharedMaterials;
+            bool hasMatch = false;
+            for (int i = 0; i < shared.Length; i++)
             {
-                if (m.name == "Base_Body (Instance)" || m.name.StartsWith("Mask_") || m.name.StartsWith("mask_"))
+                if (shared[i] != null && IsBodyColorMaterialName(shared[i].name))
+                {
+                    hasMatch = true;
+                    break;
+                }
+            }
+
+            if (!hasMatch)
+            {
+                continue;
+            }
+
+            Material[] instanced = r.materials;
+            for (int i = 0; i < instanced.Length; i++)
+            {
+                Material m = instanced[i];
+                if (m == null)
+                {
+                    continue;
+                }
+
+                if (i < shared.Length && !ReferenceEquals(m, shared[i]))
+                {
+                    _ownedMaterials.Add(m);
+                }
+
+                if (IsBodyColorMaterialName(m.name))
                 {
                     matArray.Add(m);
                 }
@@ -48,10 +85,22 @@ public class BodyColor : MonoBehaviour
         //Debug.Log($"Material Count: {matArray.Count}");
     }
 
+    private void OnDestroy()
+    {
+        foreach (Material m in _ownedMaterials)
+        {
+            if (m != null)
+            {
+                Destroy(m);
+            }
+        }
+        _ownedMaterials.Clear();
+    }
+
     Color ClampColor(Color unclampedColor)
     {
         //clamp color to selected HSV range
-        Color.RGBToHSV(selectedColor, out float h, out float s, out float v);
+        Color.RGBToHSV(unclampedColor, out float h, out float s, out float v);
         h = Mathf.Clamp(h, _h.x, _h.y);
         s = Mathf.Clamp(s, _s.x, _s.y);
         v = Mathf.Clamp(v, _v.x, _v.y);
