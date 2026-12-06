@@ -539,6 +539,12 @@ namespace BitCraft
             ShowMapChanged(show, true);
 
             Camera.cullingMask = show ? MapMask : WorldMask;
+
+            var uac = Camera.GetUniversalAdditionalCameraData();
+            if (uac != null && uac.antialiasing == AntialiasingMode.TemporalAntiAliasing)
+            {
+                uac.resetHistory = true;
+            }
         }
 
         public void ShowMapTransitionEnded(bool show)

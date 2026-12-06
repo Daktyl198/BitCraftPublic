@@ -72,11 +72,24 @@ public class MainSceneController : MonoBehaviour
 
     public static CustomCoroutineRunner CoroutineRunner { get; private set; } = new CustomCoroutineRunner();
 
+    private enum RuntimeAntiAliasingMode
+    {
+        None,
+        Fxaa,
+        Smaa,
+        Taa,
+        Msaa2x,
+        Msaa4x,
+    }
+
     private const float RuntimeShadowDistance = 260f;
     private static bool _hasParsedShadowDistanceArg;
     private static float _targetShadowDistance = RuntimeShadowDistance;
+    private static bool _hasParsedAntiAliasingArg;
+    private static RuntimeAntiAliasingMode _targetAntiAliasingMode = RuntimeAntiAliasingMode.Taa;
 #if UNITY_EDITOR
     private static readonly Dictionary<UniversalRenderPipelineAsset, float> OriginalEditorShadowDistances = new();
+    private static readonly Dictionary<UniversalRenderPipelineAsset, int> OriginalEditorMsaaCounts = new();
 #endif
 
     private void Awake()
@@ -109,8 +122,9 @@ public class MainSceneController : MonoBehaviour
             SpacetimeService.conn.Db.ExplorationChunksStateV2.OnUpdate -= ExplorationChunksState_OnUpdate;
             Player.Local.OnPlayerLargeTileChanged -= OnPlayerLargeTileChanged;
         }
+        FloatingOriginManager.OriginShifted -= OnFloatingOriginShifted;
 #if UNITY_EDITOR
-        RestoreEditorShadowDistances();
+        RestoreEditorPipelineOverrides();
 #endif
     }
     private void AdminBroadcast_OnUpdate(EventContext dbEvent, AdminBroadcast oldValue, AdminBroadcast newValue)
@@ -208,6 +222,8 @@ public class MainSceneController : MonoBehaviour
 
         SetEnableVSync(UserPrefs.VerticalSync);
         SetQualityLevel(UserPrefs.Quality);
+        FloatingOriginManager.OriginShifted -= OnFloatingOriginShifted;
+        FloatingOriginManager.OriginShifted += OnFloatingOriginShifted;
 
         if (GameInitializer.IsFirstInit)
         {
@@ -270,6 +286,7 @@ public class MainSceneController : MonoBehaviour
     {
         QualitySettings.SetQualityLevel((int)qualityOption);
         SetShadowSoftness(UserPrefs.ShadowSoftness);
+        ApplyRuntimeAntiAliasing();
     }
 
     public void SetShadowSoftness(float softness)
@@ -344,8 +361,152 @@ public class MainSceneController : MonoBehaviour
         renderPipelineAsset.shadowDistance = _targetShadowDistance;
     }
 
+    private static void ParseAntiAliasingArgIfNeeded()
+    {
+        if (_hasParsedAntiAliasingArg)
+        {
+            return;
+        }
+
+        _hasParsedAntiAliasingArg = true;
+        const string prefix = "-aa=";
+        var args = Environment.GetCommandLineArgs();
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (!arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var value = arg.Substring(prefix.Length).Trim();
+            if (string.Equals(value, "none", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(value, "off", StringComparison.OrdinalIgnoreCase))
+            {
+                _targetAntiAliasingMode = RuntimeAntiAliasingMode.None;
+            }
+            else if (string.Equals(value, "fxaa", StringComparison.OrdinalIgnoreCase))
+            {
+                _targetAntiAliasingMode = RuntimeAntiAliasingMode.Fxaa;
+            }
+            else if (string.Equals(value, "smaa", StringComparison.OrdinalIgnoreCase))
+            {
+                _targetAntiAliasingMode = RuntimeAntiAliasingMode.Smaa;
+            }
+            else if (string.Equals(value, "taa", StringComparison.OrdinalIgnoreCase))
+            {
+                _targetAntiAliasingMode = RuntimeAntiAliasingMode.Taa;
+            }
+            else if (string.Equals(value, "msaa2", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(value, "msaa2x", StringComparison.OrdinalIgnoreCase))
+            {
+                _targetAntiAliasingMode = RuntimeAntiAliasingMode.Msaa2x;
+            }
+            else if (string.Equals(value, "msaa", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(value, "msaa4", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(value, "msaa4x", StringComparison.OrdinalIgnoreCase))
+            {
+                _targetAntiAliasingMode = RuntimeAntiAliasingMode.Msaa4x;
+            }
+            break;
+        }
+    }
+
+    private static void ApplyRuntimeAntiAliasing()
+    {
+        ParseAntiAliasingArgIfNeeded();
+
+        var renderPipelineAsset =
+            QualitySettings.renderPipeline as UniversalRenderPipelineAsset ??
+            GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+
+        var msaaSamples = _targetAntiAliasingMode switch
+        {
+            RuntimeAntiAliasingMode.Msaa2x => 2,
+            RuntimeAntiAliasingMode.Msaa4x => 4,
+            _ => 1,
+        };
+
+        if (renderPipelineAsset != null)
+        {
 #if UNITY_EDITOR
-    private static void RestoreEditorShadowDistances()
+            if (!OriginalEditorMsaaCounts.ContainsKey(renderPipelineAsset))
+            {
+                OriginalEditorMsaaCounts[renderPipelineAsset] = renderPipelineAsset.msaaSampleCount;
+            }
+#endif
+            renderPipelineAsset.msaaSampleCount = msaaSamples;
+        }
+
+        var cam = ResolveMainCamera();
+        if (cam == null)
+        {
+            return;
+        }
+
+        cam.allowMSAA = msaaSamples > 1;
+        var uac = cam.GetUniversalAdditionalCameraData();
+        if (uac == null)
+        {
+            return;
+        }
+
+        switch (_targetAntiAliasingMode)
+        {
+            case RuntimeAntiAliasingMode.Fxaa:
+                uac.antialiasing = AntialiasingMode.FastApproximateAntialiasing;
+                break;
+            case RuntimeAntiAliasingMode.Smaa:
+                uac.antialiasing = AntialiasingMode.SubpixelMorphologicalAntiAliasing;
+                uac.antialiasingQuality = AntialiasingQuality.High;
+                break;
+            case RuntimeAntiAliasingMode.Taa:
+                uac.antialiasing = AntialiasingMode.TemporalAntiAliasing;
+                ref var taa = ref uac.taaSettings;
+                taa.quality = TemporalAAQuality.High;
+                taa.baseBlendFactor = 0.875f;
+                taa.varianceClampScale = 0.85f;
+                taa.contrastAdaptiveSharpening = 0.25f;
+                uac.resetHistory = true;
+                break;
+            default:
+                uac.antialiasing = AntialiasingMode.None;
+                break;
+        }
+    }
+
+    private static Camera ResolveMainCamera()
+    {
+        if (Shared != null && Shared._camera != null)
+        {
+            return Shared._camera;
+        }
+
+        if (CameraController.Instance != null && CameraController.Instance.Camera != null)
+        {
+            return CameraController.Instance.Camera;
+        }
+
+        return Camera.main;
+    }
+
+    private static void OnFloatingOriginShifted(Vector3 _)
+    {
+        var cam = ResolveMainCamera();
+        if (cam == null)
+        {
+            return;
+        }
+
+        var uac = cam.GetUniversalAdditionalCameraData();
+        if (uac != null && uac.antialiasing == AntialiasingMode.TemporalAntiAliasing)
+        {
+            uac.resetHistory = true;
+        }
+    }
+
+#if UNITY_EDITOR
+    private static void RestoreEditorPipelineOverrides()
     {
         foreach (var kv in OriginalEditorShadowDistances)
         {
@@ -356,6 +517,16 @@ public class MainSceneController : MonoBehaviour
         }
 
         OriginalEditorShadowDistances.Clear();
+
+        foreach (var kv in OriginalEditorMsaaCounts)
+        {
+            if (kv.Key != null)
+            {
+                kv.Key.msaaSampleCount = kv.Value;
+            }
+        }
+
+        OriginalEditorMsaaCounts.Clear();
     }
 #endif
 
