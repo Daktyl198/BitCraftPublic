@@ -275,8 +275,11 @@ public class Feature : IOutline
         _model.SetActive(true);
         TagParticleCategory();
         _renderers = _model.GetComponentsInChildren<Renderer>(true);
-        // Components like PrefabRandomizer might spawn additional meshes on Start(), so just refresh the list.
-        SharedGameObject.Instance.StartCoroutine(RefreshRenderersListNextFrame());
+        // Components like PrefabRandomizer might spawn additional meshes on Start(), so only schedule a next-frame refresh when present.
+        if (PrefabHasRandomizer(ModelPrefab))
+        {
+            SharedGameObject.Instance.StartCoroutine(RefreshRenderersListNextFrame());
+        }
     }
 
     private IEnumerator RefreshRenderersListNextFrame()
@@ -449,8 +452,17 @@ public class Feature : IOutline
     private const int MAX_INSTANCES_OF_OBJECT_IN_POOL = 30;
     private const int MAX_ROOT_OBJECTS_IN_POOL = 1000;
 
+    private const float DeadImpostorFallbackCullScreenHeight = 0.015f;
+    private const float DeadImpostorExtendMinScreenHeight = 0.12f;
+    private const string InvisibleFallbackShaderName = "BitCraft/Fallback/Invisible";
+    private const string InternalErrorShaderName = "Hidden/InternalErrorShader";
+    private static bool _hasParsedImpostorFixArg;
+    private static bool _disableImpostorLodFix;
+
     private static Stack<GameObject> RootPool = new Stack<GameObject>(256);
     private static Dictionary<GameObject, PrefabPoolInstance> PrefabPools = new Dictionary<GameObject, PrefabPoolInstance>(128);
+    private static readonly Dictionary<GameObject, bool> PrefabHasRandomizerCache = new Dictionary<GameObject, bool>(128);
+    private static readonly Dictionary<GameObject, bool> PrefabHasDeadLodCache = new Dictionary<GameObject, bool>(128);
     private static int ObjectsInPool;
     private static Transform _PoolRootTransform;
     private static Transform PoolRootTransform
@@ -479,7 +491,220 @@ public class Feature : IOutline
                 return pool.Pool.Pop();
             }
         }
-        return GameObject.Instantiate(prefab);
+        var instance = GameObject.Instantiate(prefab);
+        StripDeadImpostorLods(prefab, instance);
+        return instance;
+    }
+
+    private static bool PrefabHasRandomizer(GameObject prefab)
+    {
+        if (prefab == null)
+        {
+            return false;
+        }
+
+        if (!PrefabHasRandomizerCache.TryGetValue(prefab, out var hasRandomizer))
+        {
+            hasRandomizer = prefab.GetComponentInChildren<PrefabRandomizer>(true) != null;
+            PrefabHasRandomizerCache[prefab] = hasRandomizer;
+        }
+
+        return hasRandomizer;
+    }
+
+    private static void StripDeadImpostorLods(GameObject prefab, GameObject instance)
+    {
+        if (prefab == null || instance == null || IsImpostorLodFixDisabled())
+        {
+            return;
+        }
+
+        if (!PrefabHasDeadLodCache.TryGetValue(prefab, out var hasDeadLod))
+        {
+            hasDeadLod = InspectHasDeadTrailingLod(prefab);
+            PrefabHasDeadLodCache[prefab] = hasDeadLod;
+        }
+
+        if (!hasDeadLod)
+        {
+            return;
+        }
+
+        var lodGroups = instance.GetComponentsInChildren<LODGroup>(true);
+        for (var i = 0; i < lodGroups.Length; i++)
+        {
+            var lodGroup = lodGroups[i];
+            if (lodGroup == null)
+            {
+                continue;
+            }
+
+            var lods = lodGroup.GetLODs();
+            var validCount = lods.Length;
+            while (validCount > 1 && IsDeadStrippedLod(lods[validCount - 1]))
+            {
+                validCount--;
+            }
+
+            if (validCount >= lods.Length)
+            {
+                continue;
+            }
+
+            for (var deadIdx = validCount; deadIdx < lods.Length; deadIdx++)
+            {
+                var deadRenderers = lods[deadIdx].renderers;
+                if (deadRenderers == null)
+                {
+                    continue;
+                }
+
+                for (var r = 0; r < deadRenderers.Length; r++)
+                {
+                    var deadRenderer = deadRenderers[r];
+                    if (deadRenderer == null)
+                    {
+                        continue;
+                    }
+
+                    deadRenderer.enabled = false;
+                    var deadGo = deadRenderer.gameObject;
+                    if (deadGo != lodGroup.gameObject && !GameObjectHasValidLodRenderer(deadGo, lods, validCount))
+                    {
+                        deadGo.SetActive(false);
+                    }
+                }
+            }
+
+            var rebuilt = new LOD[validCount];
+            System.Array.Copy(lods, rebuilt, validCount);
+            if (rebuilt[validCount - 1].screenRelativeTransitionHeight >= DeadImpostorExtendMinScreenHeight)
+            {
+                rebuilt[validCount - 1].screenRelativeTransitionHeight = DeadImpostorFallbackCullScreenHeight;
+            }
+
+            lodGroup.SetLODs(rebuilt);
+            if (lodGroup.size <= 0f)
+            {
+                lodGroup.RecalculateBounds();
+            }
+        }
+    }
+
+    private static bool IsImpostorLodFixDisabled()
+    {
+        if (!_hasParsedImpostorFixArg)
+        {
+            _hasParsedImpostorFixArg = true;
+            var args = System.Environment.GetCommandLineArgs();
+            for (var i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "-noImpostorLodFix", System.StringComparison.OrdinalIgnoreCase))
+                {
+                    _disableImpostorLodFix = true;
+                    break;
+                }
+            }
+        }
+
+        return _disableImpostorLodFix;
+    }
+
+    private static bool GameObjectHasValidLodRenderer(GameObject targetGo, LOD[] lods, int validCount)
+    {
+        for (var i = 0; i < validCount; i++)
+        {
+            var renderers = lods[i].renderers;
+            if (renderers == null)
+            {
+                continue;
+            }
+
+            for (var r = 0; r < renderers.Length; r++)
+            {
+                if (renderers[r] != null && renderers[r].gameObject == targetGo)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool InspectHasDeadTrailingLod(GameObject prefab)
+    {
+        var lodGroups = prefab.GetComponentsInChildren<LODGroup>(true);
+        for (var i = 0; i < lodGroups.Length; i++)
+        {
+            var lodGroup = lodGroups[i];
+            if (lodGroup == null)
+            {
+                continue;
+            }
+
+            var lods = lodGroup.GetLODs();
+            if (lods.Length > 1 && IsDeadStrippedLod(lods[lods.Length - 1]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsDeadStrippedLod(in LOD lod)
+    {
+        var renderers = lod.renderers;
+        if (renderers == null || renderers.Length == 0)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < renderers.Length; i++)
+        {
+            if (!IsDeadStrippedRenderer(renderers[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsDeadStrippedRenderer(Renderer r)
+    {
+        if (r == null)
+        {
+            return true;
+        }
+
+        if (r is MeshRenderer)
+        {
+            if (!r.TryGetComponent<MeshFilter>(out var filter) || filter.sharedMesh == null)
+            {
+                return true;
+            }
+        }
+
+        var mats = r.sharedMaterials;
+        if (mats == null || mats.Length == 0)
+        {
+            return true;
+        }
+
+        for (var i = 0; i < mats.Length; i++)
+        {
+            var mat = mats[i];
+            if (mat != null && mat.shader != null &&
+                mat.shader.name != InvisibleFallbackShaderName &&
+                mat.shader.name != InternalErrorShaderName)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private void ReturnObjectsToPool()
@@ -584,6 +809,8 @@ public class Feature : IOutline
         }
 
         PrefabPools.Clear();
+        PrefabHasRandomizerCache.Clear();
+        PrefabHasDeadLodCache.Clear();
         ObjectsInPool = 0;
 
         if (_PoolRootTransform != null)
