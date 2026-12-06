@@ -72,6 +72,13 @@ public class MainSceneController : MonoBehaviour
 
     public static CustomCoroutineRunner CoroutineRunner { get; private set; } = new CustomCoroutineRunner();
 
+    private const float RuntimeShadowDistance = 260f;
+    private static bool _hasParsedShadowDistanceArg;
+    private static float _targetShadowDistance = RuntimeShadowDistance;
+#if UNITY_EDITOR
+    private static readonly Dictionary<UniversalRenderPipelineAsset, float> OriginalEditorShadowDistances = new();
+#endif
+
     private void Awake()
     {
         if (Shared == null)
@@ -102,6 +109,9 @@ public class MainSceneController : MonoBehaviour
             SpacetimeService.conn.Db.ExplorationChunksStateV2.OnUpdate -= ExplorationChunksState_OnUpdate;
             Player.Local.OnPlayerLargeTileChanged -= OnPlayerLargeTileChanged;
         }
+#if UNITY_EDITOR
+        RestoreEditorShadowDistances();
+#endif
     }
     private void AdminBroadcast_OnUpdate(EventContext dbEvent, AdminBroadcast oldValue, AdminBroadcast newValue)
     {
@@ -286,6 +296,7 @@ public class MainSceneController : MonoBehaviour
         if (renderPipelineAsset != null)
         {
             renderPipelineAsset.shadowCascadeCount = cascadeCount;
+            ApplyRuntimeShadowDistance(renderPipelineAsset);
         }
 
         foreach (var light in FindObjectsOfType<Light>(true))
@@ -300,6 +311,53 @@ public class MainSceneController : MonoBehaviour
             additionalLightData.softShadowQuality = softShadowQuality;
         }
     }
+
+    private static void ApplyRuntimeShadowDistance(UniversalRenderPipelineAsset renderPipelineAsset)
+    {
+        if (renderPipelineAsset == null)
+        {
+            return;
+        }
+
+        if (!_hasParsedShadowDistanceArg)
+        {
+            _hasParsedShadowDistanceArg = true;
+            const string prefix = "-shadowDistance=";
+            var args = Environment.GetCommandLineArgs();
+            for (var i = 0; i < args.Length; i++)
+            {
+                if (args[i].StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                    float.TryParse(args[i].Substring(prefix.Length), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+                {
+                    _targetShadowDistance = Mathf.Max(0f, parsed);
+                    break;
+                }
+            }
+        }
+
+#if UNITY_EDITOR
+        if (!OriginalEditorShadowDistances.ContainsKey(renderPipelineAsset))
+        {
+            OriginalEditorShadowDistances[renderPipelineAsset] = renderPipelineAsset.shadowDistance;
+        }
+#endif
+        renderPipelineAsset.shadowDistance = _targetShadowDistance;
+    }
+
+#if UNITY_EDITOR
+    private static void RestoreEditorShadowDistances()
+    {
+        foreach (var kv in OriginalEditorShadowDistances)
+        {
+            if (kv.Key != null)
+            {
+                kv.Key.shadowDistance = kv.Value;
+            }
+        }
+
+        OriginalEditorShadowDistances.Clear();
+    }
+#endif
 
     public void RefreshHexTerrain(Action onTerrainUpdateFinished = null)
     {

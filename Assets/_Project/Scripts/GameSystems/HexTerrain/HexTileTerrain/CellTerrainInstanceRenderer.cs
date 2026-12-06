@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 using Object = UnityEngine.Object;
 
 namespace BitCraft.Tools
@@ -15,19 +16,84 @@ namespace BitCraft.Tools
     public sealed class CellTerrainInstanceRenderer : TerrainInstanceRenderer
     {
         private const int MaxInstancesPerCall = 1023;
-        private const float CellSize = 64f;
+        private const float DefaultCellSize = 64f;
         private const int CellSplitThreshold = 128;
         private const int CellMergeThreshold = 64;
+        private const float OffScreenShadowCullMargin = 32f;
+
+        private static bool _hasParsedCellSizeArg;
+        private static float _cellSize = DefaultCellSize;
+
+        private static float ActiveCellSize
+        {
+            get
+            {
+                if (!_hasParsedCellSizeArg)
+                {
+                    _hasParsedCellSizeArg = true;
+                    const string prefix = "-terrainCellSize=";
+                    var args = Environment.GetCommandLineArgs();
+                    for (var i = 0; i < args.Length; i++)
+                    {
+                        if (args[i].StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                            float.TryParse(args[i].Substring(prefix.Length), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+                        {
+                            _cellSize = Mathf.Clamp(parsed, 16f, 256f);
+                            break;
+                        }
+                    }
+                }
+
+                return _cellSize;
+            }
+        }
+
+        private struct DrawItemKey : IEquatable<DrawItemKey>
+        {
+            public Mesh Mesh;
+            public int SubMesh;
+            public Material Material;
+            public ShadowCastingMode ShadowMode;
+            public bool ReceiveShadows;
+            public int Layer;
+            public uint RenderingLayerMask;
+
+            public bool Equals(DrawItemKey other) =>
+                ReferenceEquals(Mesh, other.Mesh) &&
+                SubMesh == other.SubMesh &&
+                ReferenceEquals(Material, other.Material) &&
+                ShadowMode == other.ShadowMode &&
+                ReceiveShadows == other.ReceiveShadows &&
+                Layer == other.Layer &&
+                RenderingLayerMask == other.RenderingLayerMask;
+
+            public override bool Equals(object obj) => obj is DrawItemKey other && Equals(other);
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    var h = Mesh != null ? Mesh.GetHashCode() : 0;
+                    h = (h * 397) ^ SubMesh;
+                    h = (h * 397) ^ (Material != null ? Material.GetHashCode() : 0);
+                    h = (h * 397) ^ (int)ShadowMode;
+                    h = (h * 397) ^ (ReceiveShadows ? 1 : 0);
+                    h = (h * 397) ^ Layer;
+                    h = (h * 397) ^ (int)RenderingLayerMask;
+                    return h;
+                }
+            }
+        }
 
         private sealed class DrawItem
         {
             public Mesh Mesh;
             public int SubMesh;
             public RenderParams Params;
-            public Matrix4x4 Local;
-            public bool IsIdentity;
-            public Vector3 LocalBoundsCenter;
-            public Vector3 LocalBoundsExtents;
+            public readonly List<Matrix4x4> LocalMatrices = new();
+            public readonly List<Vector3> LocalBoundsCenters = new();
+            public readonly List<Vector3> LocalBoundsExtents = new();
+            public bool SingleIdentity;
         }
 
         private struct SlotRef
@@ -65,7 +131,56 @@ namespace BitCraft.Tools
             public readonly Cell SingleCell = new();
             public readonly Dictionary<long, Cell> Cells = new();
             public SlotRef[] SlotToCell = Array.Empty<SlotRef>();
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            public string DebugName;
+            public int LastOnScreenCells;
+            public int LastOffScreenShadowCells;
+            public int LastCulledCells;
+            public int LastOnScreenCalls;
+            public int LastOffScreenShadowCalls;
+            public int LastOnScreenInstances;
+            public int LastOffScreenShadowInstances;
+#endif
         }
+
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+        internal struct FrameStats
+        {
+            public int TotalPrototypes;
+            public int ActivePrototypes;
+            public int TotalCells;
+            public int OnScreenCells;
+            public int OffScreenShadowCells;
+            public int CulledCells;
+            public int OnScreenDrawCalls;
+            public int OffScreenShadowDrawCalls;
+            public int OnScreenInstances;
+            public int OffScreenShadowInstances;
+            public int DirtyCellsPacked;
+            public double DrawCpuMs;
+        }
+
+        internal struct PrototypeSnapshot
+        {
+            public string Name;
+            public int SubMeshItems;
+            public int ActiveInstances;
+            public int CellCount;
+            public bool CastsShadows;
+            public int OnScreenCells;
+            public int OffScreenShadowCells;
+            public int OnScreenCalls;
+            public int OffScreenShadowCalls;
+            public int OnScreenInstances;
+            public int OffScreenShadowInstances;
+            public long EstimatedTrisPerInstance;
+        }
+
+        internal static CellTerrainInstanceRenderer ActiveInstance { get; private set; }
+        internal FrameStats LastFrameStats => _lastFrameStats;
+        private FrameStats _lastFrameStats;
+        private FrameStats _currentFrameStats;
+#endif
 
         private sealed class HashIndexComparer : IComparer<int>
         {
@@ -234,12 +349,12 @@ namespace BitCraft.Tools
                 {
                     foreach (var cell in prototype.Cells.Values)
                     {
-                        TranslateCell(cell, prototype.Items.Count, dx, dz);
+                        TranslateCell(cell, prototype.Items, dx, dz);
                     }
                 }
                 else
                 {
-                    TranslateCell(prototype.SingleCell, prototype.Items.Count, dx, dz);
+                    TranslateCell(prototype.SingleCell, prototype.Items, dx, dz);
                 }
 
                 prototype.ShiftedSinceLastUpdate = true;
@@ -265,6 +380,9 @@ namespace BitCraft.Tools
         private static Prototype BuildPrototype(GameObject prefab)
         {
             var prototype = new Prototype();
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            prototype.DebugName = prefab != null ? prefab.name : "<null>";
+#endif
             var root = prefab.transform;
 
             IEnumerable<Renderer> renderers;
@@ -278,6 +396,7 @@ namespace BitCraft.Tools
                 renderers = prefab.GetComponentsInChildren<MeshRenderer>(true);
             }
 
+            var itemMap = new Dictionary<DrawItemKey, DrawItem>(8);
             foreach (var renderer in renderers)
             {
                 if (renderer == null || !renderer.enabled || !IsActiveBelowRoot(renderer.transform, root))
@@ -295,6 +414,11 @@ namespace BitCraft.Tools
                 var local = root.worldToLocalMatrix * renderer.transform.localToWorldMatrix;
                 var meshBounds = mesh.bounds;
                 var materials = renderer.sharedMaterials;
+                var castMode = renderer.shadowCastingMode;
+                var receiveShadows = renderer.receiveShadows;
+                var layer = renderer.gameObject.layer;
+                var renderingLayerMask = renderer.renderingLayerMask;
+
                 for (var subMesh = 0; subMesh < mesh.subMeshCount && subMesh < materials.Length; subMesh++)
                 {
                     var material = GetInstancedMaterial(materials[subMesh]);
@@ -303,28 +427,50 @@ namespace BitCraft.Tools
                         continue;
                     }
 
-                    var castMode = renderer.shadowCastingMode;
                     if (castMode != ShadowCastingMode.Off)
                     {
                         prototype.CastsShadows = true;
                     }
 
-                    prototype.Items.Add(new DrawItem
+                    var key = new DrawItemKey
                     {
                         Mesh = mesh,
                         SubMesh = subMesh,
-                        Local = local,
-                        IsIdentity = local.isIdentity,
-                        LocalBoundsCenter = meshBounds.center,
-                        LocalBoundsExtents = meshBounds.extents,
-                        Params = new RenderParams(material)
+                        Material = material,
+                        ShadowMode = castMode,
+                        ReceiveShadows = receiveShadows,
+                        Layer = layer,
+                        RenderingLayerMask = renderingLayerMask,
+                    };
+
+                    if (!itemMap.TryGetValue(key, out var item))
+                    {
+                        item = new DrawItem
                         {
-                            shadowCastingMode = castMode,
-                            receiveShadows = renderer.receiveShadows,
-                            layer = renderer.gameObject.layer,
-                        },
-                    });
+                            Mesh = mesh,
+                            SubMesh = subMesh,
+                            Params = new RenderParams(material)
+                            {
+                                shadowCastingMode = castMode,
+                                receiveShadows = receiveShadows,
+                                layer = layer,
+                                renderingLayerMask = renderingLayerMask,
+                            },
+                        };
+                        itemMap.Add(key, item);
+                        prototype.Items.Add(item);
+                    }
+
+                    item.LocalMatrices.Add(local);
+                    item.LocalBoundsCenters.Add(meshBounds.center);
+                    item.LocalBoundsExtents.Add(meshBounds.extents);
                 }
+            }
+
+            for (var i = 0; i < prototype.Items.Count; i++)
+            {
+                var item = prototype.Items[i];
+                item.SingleIdentity = item.LocalMatrices.Count == 1 && item.LocalMatrices[0].isIdentity;
             }
 
             return prototype;
@@ -659,7 +805,7 @@ namespace BitCraft.Tools
             }
         }
 
-        private static void TranslateCell(Cell cell, int itemCount, float dx, float dz)
+        private static void TranslateCell(Cell cell, List<DrawItem> items, float dx, float dz)
         {
             var count = cell.Source.Count;
             if (count == 0)
@@ -678,6 +824,7 @@ namespace BitCraft.Tools
             if (!cell.Dirty && cell.Combined != null)
             {
                 var packed = cell.PackedCount;
+                var itemCount = items.Count;
                 for (var itemIndex = 0; itemIndex < itemCount && itemIndex < cell.Combined.Length; itemIndex++)
                 {
                     var arr = cell.Combined[itemIndex];
@@ -686,7 +833,8 @@ namespace BitCraft.Tools
                         continue;
                     }
 
-                    for (var k = 0; k < packed; k++)
+                    var totalMatrices = packed * items[itemIndex].LocalMatrices.Count;
+                    for (var k = 0; k < totalMatrices; k++)
                     {
                         arr[k].m03 += dx;
                         arr[k].m23 += dz;
@@ -746,41 +894,36 @@ namespace BitCraft.Tools
             for (var itemIndex = 0; itemIndex < itemCount; itemIndex++)
             {
                 var item = prototype.Items[itemIndex];
-                var arr = EnsurePooledMatrixArray(ref cell.Combined[itemIndex], count);
-                var c = item.LocalBoundsCenter;
-                var e = item.LocalBoundsExtents;
-                var isIdentity = item.IsIdentity;
-                var local = item.Local;
+                var subCount = item.LocalMatrices.Count;
+                var arr = EnsurePooledMatrixArray(ref cell.Combined[itemIndex], count * subCount);
 
-                for (var k = 0; k < count; k++)
+                if (item.SingleIdentity)
                 {
-                    var srcIndex = sortByHash ? cell.SortedOrder[k] : k;
-                    var m = cell.Source[srcIndex];
-                    if (!isIdentity)
+                    var c = item.LocalBoundsCenters[0];
+                    var e = item.LocalBoundsExtents[0];
+                    for (var k = 0; k < count; k++)
                     {
-                        m *= local;
+                        var srcIndex = sortByHash ? cell.SortedOrder[k] : k;
+                        var m = cell.Source[srcIndex];
+                        arr[k] = m;
+                        ExpandWorldBounds(m, c, e, ref min, ref max);
                     }
-
-                    arr[k] = m;
-
-                    var center = m.MultiplyPoint3x4(c);
-                    var ex = Mathf.Abs(m.m00) * e.x + Mathf.Abs(m.m01) * e.y + Mathf.Abs(m.m02) * e.z;
-                    var ey = Mathf.Abs(m.m10) * e.x + Mathf.Abs(m.m11) * e.y + Mathf.Abs(m.m12) * e.z;
-                    var ez = Mathf.Abs(m.m20) * e.x + Mathf.Abs(m.m21) * e.y + Mathf.Abs(m.m22) * e.z;
-
-                    var loX = center.x - ex;
-                    var loY = center.y - ey;
-                    var loZ = center.z - ez;
-                    var hiX = center.x + ex;
-                    var hiY = center.y + ey;
-                    var hiZ = center.z + ez;
-
-                    if (loX < min.x) min.x = loX;
-                    if (loY < min.y) min.y = loY;
-                    if (loZ < min.z) min.z = loZ;
-                    if (hiX > max.x) max.x = hiX;
-                    if (hiY > max.y) max.y = hiY;
-                    if (hiZ > max.z) max.z = hiZ;
+                }
+                else
+                {
+                    // Instance-major packing so distance-density thinning keeps exact prefix [0 .. visibleCount * subCount).
+                    var outIdx = 0;
+                    for (var k = 0; k < count; k++)
+                    {
+                        var srcIndex = sortByHash ? cell.SortedOrder[k] : k;
+                        var baseMat = cell.Source[srcIndex];
+                        for (var s = 0; s < subCount; s++)
+                        {
+                            var m = baseMat * item.LocalMatrices[s];
+                            arr[outIdx++] = m;
+                            ExpandWorldBounds(m, item.LocalBoundsCenters[s], item.LocalBoundsExtents[s], ref min, ref max);
+                        }
+                    }
                 }
             }
 
@@ -789,43 +932,110 @@ namespace BitCraft.Tools
             cell.WorldBounds = new Bounds(boundsCenter, boundsSize);
         }
 
+        private static void ExpandWorldBounds(
+            in Matrix4x4 m,
+            in Vector3 c,
+            in Vector3 e,
+            ref Vector3 min,
+            ref Vector3 max)
+        {
+            var center = m.MultiplyPoint3x4(c);
+            var ex = Mathf.Abs(m.m00) * e.x + Mathf.Abs(m.m01) * e.y + Mathf.Abs(m.m02) * e.z;
+            var ey = Mathf.Abs(m.m10) * e.x + Mathf.Abs(m.m11) * e.y + Mathf.Abs(m.m12) * e.z;
+            var ez = Mathf.Abs(m.m20) * e.x + Mathf.Abs(m.m21) * e.y + Mathf.Abs(m.m22) * e.z;
+
+            var loX = center.x - ex;
+            var loY = center.y - ey;
+            var loZ = center.z - ez;
+            var hiX = center.x + ex;
+            var hiY = center.y + ey;
+            var hiZ = center.z + ez;
+
+            if (loX < min.x) min.x = loX;
+            if (loY < min.y) min.y = loY;
+            if (loZ < min.z) min.z = loZ;
+            if (hiX > max.x) max.x = hiX;
+            if (hiY > max.y) max.y = hiY;
+            if (hiZ > max.z) max.z = hiZ;
+        }
+
         private void Draw()
         {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            ActiveInstance = this;
+            var startTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            _currentFrameStats = default;
+            _currentFrameStats.TotalPrototypes = _prototypes.Count;
+#endif
             var cam = GetMainCamera();
             var hasCamera = cam != null;
             var camPos = Vector3.zero;
+            var shadowDistance = 0f;
+            var maxShadowCullDistSq = float.PositiveInfinity;
             if (hasCamera)
             {
                 camPos = cam.transform.position;
                 GeometryUtility.CalculateFrustumPlanes(cam, _frustumPlanes);
+                shadowDistance = GetActiveShadowDistance();
+                if (shadowDistance <= 0f)
+                {
+                    maxShadowCullDistSq = 0f;
+                }
+                else
+                {
+                    var maxDist = shadowDistance + OffScreenShadowCullMargin;
+                    maxShadowCullDistSq = maxDist * maxDist;
+                }
             }
 
             foreach (var prototype in _prototypes.Values)
             {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                prototype.LastOnScreenCells = 0;
+                prototype.LastOffScreenShadowCells = 0;
+                prototype.LastCulledCells = 0;
+                prototype.LastOnScreenCalls = 0;
+                prototype.LastOffScreenShadowCalls = 0;
+                prototype.LastOnScreenInstances = 0;
+                prototype.LastOffScreenShadowInstances = 0;
+#endif
                 if (prototype.ActiveCount == 0 || prototype.Items.Count == 0)
                 {
                     continue;
                 }
 
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                _currentFrameStats.ActivePrototypes++;
+                _currentFrameStats.TotalCells += prototype.UseCells ? prototype.Cells.Count : 1;
+#endif
+
                 if (prototype.UseCells)
                 {
                     foreach (var cell in prototype.Cells.Values)
                     {
-                        DrawCell(cell, prototype, hasCamera, camPos);
+                        DrawCell(cell, prototype, hasCamera, camPos, maxShadowCullDistSq);
                     }
                 }
                 else
                 {
-                    DrawCell(prototype.SingleCell, prototype, hasCamera, camPos);
+                    DrawCell(prototype.SingleCell, prototype, hasCamera, camPos, maxShadowCullDistSq);
                 }
             }
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            var elapsedTicks = System.Diagnostics.Stopwatch.GetTimestamp() - startTicks;
+            _currentFrameStats.DrawCpuMs = elapsedTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            _lastFrameStats = _currentFrameStats;
+#endif
         }
 
-        private void DrawCell(Cell cell, Prototype prototype, bool hasCamera, Vector3 camPos)
+        private void DrawCell(Cell cell, Prototype prototype, bool hasCamera, Vector3 camPos, float maxShadowCullDistSq)
         {
             if (cell.Dirty)
             {
                 PackDirtyCell(cell, prototype);
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                _currentFrameStats.DirtyCellsPacked++;
+#endif
             }
 
             var packedCount = cell.PackedCount;
@@ -835,9 +1045,16 @@ namespace BitCraft.Tools
             }
 
             var onScreen = !hasCamera || GeometryUtility.TestPlanesAABB(_frustumPlanes, cell.WorldBounds);
-            if (!onScreen && !prototype.CastsShadows)
+            if (!onScreen)
             {
-                return;
+                if (!prototype.CastsShadows || (hasCamera && (maxShadowCullDistSq <= 0f || cell.WorldBounds.SqrDistance(camPos) > maxShadowCullDistSq)))
+                {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                    _currentFrameStats.CulledCells++;
+                    prototype.LastCulledCells++;
+#endif
+                    return;
+                }
             }
 
             var visibleCount = packedCount;
@@ -851,10 +1068,27 @@ namespace BitCraft.Tools
                     visibleCount = LowerBound(cell.SortedHash, packedCount, threshold);
                     if (visibleCount == 0)
                     {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                        _currentFrameStats.CulledCells++;
+                        prototype.LastCulledCells++;
+#endif
                         return;
                     }
                 }
             }
+
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            if (onScreen)
+            {
+                _currentFrameStats.OnScreenCells++;
+                prototype.LastOnScreenCells++;
+            }
+            else
+            {
+                _currentFrameStats.OffScreenShadowCells++;
+                prototype.LastOffScreenShadowCells++;
+            }
+#endif
 
             var items = prototype.Items;
             var itemCount = items.Count;
@@ -875,12 +1109,78 @@ namespace BitCraft.Tools
                 }
 
                 var matrices = cell.Combined[i];
-                for (var start = 0; start < visibleCount; start += MaxInstancesPerCall)
+                var totalMatrices = visibleCount * item.LocalMatrices.Count;
+                for (var start = 0; start < totalMatrices; start += MaxInstancesPerCall)
                 {
-                    var count = Mathf.Min(MaxInstancesPerCall, visibleCount - start);
+                    var count = Mathf.Min(MaxInstancesPerCall, totalMatrices - start);
                     Graphics.RenderMeshInstanced(rp, item.Mesh, item.SubMesh, matrices, count, start);
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                    if (onScreen)
+                    {
+                        _currentFrameStats.OnScreenDrawCalls++;
+                        _currentFrameStats.OnScreenInstances += count;
+                        prototype.LastOnScreenCalls++;
+                        prototype.LastOnScreenInstances += count;
+                    }
+                    else
+                    {
+                        _currentFrameStats.OffScreenShadowDrawCalls++;
+                        _currentFrameStats.OffScreenShadowInstances += count;
+                        prototype.LastOffScreenShadowCalls++;
+                        prototype.LastOffScreenShadowInstances += count;
+                    }
+#endif
                 }
             }
+        }
+
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+        internal void CollectPrototypeSnapshots(List<PrototypeSnapshot> output)
+        {
+            output.Clear();
+            foreach (var kv in _prototypes)
+            {
+                var prefab = kv.Key;
+                var p = kv.Value;
+                if (p.ActiveCount == 0 || p.Items.Count == 0)
+                {
+                    continue;
+                }
+
+                long trisPerInstance = 0;
+                for (var i = 0; i < p.Items.Count; i++)
+                {
+                    var item = p.Items[i];
+                    if (item.Mesh != null && item.SubMesh < item.Mesh.subMeshCount)
+                    {
+                        trisPerInstance += (item.Mesh.GetIndexCount(item.SubMesh) / 3) * item.LocalMatrices.Count;
+                    }
+                }
+
+                output.Add(new PrototypeSnapshot
+                {
+                    Name = prefab != null ? prefab.name : (p.DebugName ?? "<null>"),
+                    SubMeshItems = p.Items.Count,
+                    ActiveInstances = p.ActiveCount,
+                    CellCount = p.UseCells ? p.Cells.Count : 1,
+                    CastsShadows = p.CastsShadows,
+                    OnScreenCells = p.LastOnScreenCells,
+                    OffScreenShadowCells = p.LastOffScreenShadowCells,
+                    OnScreenCalls = p.LastOnScreenCalls,
+                    OffScreenShadowCalls = p.LastOffScreenShadowCalls,
+                    OnScreenInstances = p.LastOnScreenInstances,
+                    OffScreenShadowInstances = p.LastOffScreenShadowInstances,
+                    EstimatedTrisPerInstance = trisPerInstance,
+                });
+            }
+        }
+#endif
+
+        private static float GetActiveShadowDistance()
+        {
+            var urp = QualitySettings.renderPipeline as UniversalRenderPipelineAsset ??
+                      GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+            return urp != null ? urp.shadowDistance : QualitySettings.shadowDistance;
         }
 
         private static Camera GetMainCamera()
@@ -896,8 +1196,9 @@ namespace BitCraft.Tools
 
         private static long ComputeCellKey(float absX, float absZ)
         {
-            var cx = Mathf.FloorToInt(absX / CellSize);
-            var cz = Mathf.FloorToInt(absZ / CellSize);
+            var size = ActiveCellSize;
+            var cx = Mathf.FloorToInt(absX / size);
+            var cz = Mathf.FloorToInt(absZ / size);
             return ((long)cx << 32) | (uint)cz;
         }
 
@@ -1096,6 +1397,16 @@ namespace BitCraft.Tools
             public CellTerrainInstanceRenderer Owner;
 
             private void LateUpdate() => Owner?.Draw();
+
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            private void OnDestroy()
+            {
+                if (ActiveInstance == Owner)
+                {
+                    ActiveInstance = null;
+                }
+            }
+#endif
         }
     }
 }
