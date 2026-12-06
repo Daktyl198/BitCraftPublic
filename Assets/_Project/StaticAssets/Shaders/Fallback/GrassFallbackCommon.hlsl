@@ -38,6 +38,9 @@ float2 GetWindDirXZ()
 // Simple ambient sway. The vertex colour's red channel masks bending (0 at the root, 1 at the tip).
 // Used identically across all four passes so shadows and depth stay in phase with rendered foliage;
 // early-outs on root vertices or non-wind materials.
+// Authored materials use Staggart Stylized Grass _WindSpeed values (commonly 3-7, which originally
+// scrolled a world-space wind noise map rather than direct radians/sec), so scale by 0.25 for a
+// natural ~3.5-8s sway cycle.
 float3 ApplyWind(float3 positionWS, float mask, float objectRand)
 {
     if (_WindAmbientStrength <= 0.001h || mask <= 0.001)
@@ -46,9 +49,9 @@ float3 ApplyWind(float3 positionWS, float mask, float objectRand)
     }
 
     float vertexRand = Hash13(positionWS * 7.3) * (float)_WindVertexRand * 0.25;
-    float phase = _Time.y * (float)_WindSpeed + objectRand * (float)_WindObjectRand * 6.2831 + vertexRand + dot(positionWS.xz, float2(0.13, 0.17));
+    float phase = _Time.y * ((float)_WindSpeed * 0.25) + objectRand * (float)_WindObjectRand * 6.2831 + vertexRand + dot(positionWS.xz, float2(0.13, 0.17));
     float swing = (float)_WindSwinging;
-    float sway = sin(phase) * (1.0 - swing) + sin(phase * 2.3) * swing;
+    float sway = sin(phase) * (1.0 - swing) + sin(phase * 1.7) * swing;
     float2 dirXZ = GetWindDirXZ();
     positionWS.xz += dirXZ * (sway * (float)_WindAmbientStrength * mask * 0.5);
     return positionWS;
