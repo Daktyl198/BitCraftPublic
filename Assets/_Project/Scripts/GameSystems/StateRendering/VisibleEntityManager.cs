@@ -379,6 +379,13 @@ public class VisibleEntityManager : MonoBehaviour
 
     private void ResourceDepletedEvent_OnInsert(EventContext _, ResourceDepletedEvent resourceDepletedEvent)
     {
+        if (ResourcesByEntityId.TryGetValue(resourceDepletedEvent.ResourceEntityId, out var depletedFeature)
+            && !depletedFeature.HasModelInstance
+            && depletedFeature.PrefabHasVfxSource())
+        {
+            depletedFeature.EnsureModel();
+        }
+
         Players.TryGetValue(resourceDepletedEvent.PlayerEntityId, out var player);
         VfxEvents.RaiseExtractDepleted(resourceDepletedEvent.ResourceEntityId, resourceDepletedEvent.PlayerEntityId, player);
 
@@ -1861,10 +1868,6 @@ public class VisibleEntityManager : MonoBehaviour
         }
 
         feature.EntityId = state.EntityId;
-        feature.SetPrefab(newPosition, chosenModel, models.gpuInstance, models.spawnCollidersOnGPUInstances);
-        feature.LastHealth = ResourceHealthState.GetHealth(state.EntityId);
-        feature.FeatureEntity.EntityId = state.EntityId;
-
         if (state.DirectionIndex == -1)
         {
             var hash = HexMetrics.SampleHashGrid(newPosition);
@@ -1872,8 +1875,15 @@ public class VisibleEntityManager : MonoBehaviour
         }
         else
         {
-            feature.Model.transform.forward = ((HexDirection)state.DirectionIndex).Forward();
+            var forward = ((HexDirection)state.DirectionIndex).Forward();
+            if (forward.sqrMagnitude > 1e-6f)
+            {
+                feature.SetRootRotation(Quaternion.LookRotation(forward, Vector3.up) * Quaternion.Inverse(chosenModel.transform.localRotation));
+            }
         }
+
+        feature.SetPrefab(newPosition, chosenModel, models.gpuInstance, models.spawnCollidersOnGPUInstances);
+        feature.LastHealth = ResourceHealthState.GetHealth(state.EntityId);
 
         var coord = state.VemCoordinates;
         Resources[coord] = feature;
@@ -1967,7 +1977,12 @@ public class VisibleEntityManager : MonoBehaviour
         ResourcesByEntityId.Remove(entityId);
         AllOutlines.Remove(entityId);
 
-        bool hasDepleteAnimation = allowDespawnAnimation && feature.FeatureEntity && feature.FeatureEntity.KeepAliveDuringDeplete;
+        if (allowDespawnAnimation && !feature.HasModelInstance && feature.PrefabHasVfxSource())
+        {
+            feature.EnsureModel();
+        }
+
+        bool hasDepleteAnimation = allowDespawnAnimation && feature.HasModelInstance && feature.FeatureEntity != null && feature.FeatureEntity.KeepAliveDuringDeplete;
         feature.WillDespawn(hasDepleteAnimation);
 
         //Reached from the ResourceState delete path, so by now the row is usually already gone and Get

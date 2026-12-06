@@ -593,9 +593,9 @@ public class Discovery : MonoBehaviour
                     {
                         glowEntry.distance = distance;
                         glowEntry.location = coord;
-                        glowEntry.target = feature.Model;
+                        glowEntry.target = feature.HasModelInstance ? feature.Model : null;
                         glowEntry.glow.SetActive(true);
-                        glowEntry.glow.transform.position = glowEntry.target.transform.position;
+                        glowEntry.glow.transform.position = feature.GetRootPosition();
                         glowEntry.glow.transform.localRotation = Quaternion.identity;
                     }
                 }

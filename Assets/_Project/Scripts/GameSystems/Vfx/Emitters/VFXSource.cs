@@ -26,6 +26,11 @@ namespace BitCraft.VFX
 
         private void Start()
         {
+            if (_initialized)
+            {
+                return;
+            }
+
             if (behaviour == null)
             {
                 Debug.LogError("Behavior can't be null. Disabling VfxSource", this);
@@ -37,6 +42,14 @@ namespace BitCraft.VFX
             behaviour.Initialize(this);
             _initialized = true;
             OnEnable();
+        }
+
+        internal void EnsureInitialized()
+        {
+            if (!_initialized)
+            {
+                Start();
+            }
         }
 
         private void OnEnable()

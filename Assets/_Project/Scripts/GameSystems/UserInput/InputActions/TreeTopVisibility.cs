@@ -31,6 +31,11 @@ namespace BitCraft
                 return;
             }
 
+            if (!resource.HasModelInstance)
+            {
+                return;
+            }
+
             // Only inspect the affected resource; reuse the list to avoid allocating an array per action change.
             resource.FeatureEntity.GetComponentsInChildren(true, ResourceParts);
             foreach (var part in ResourceParts)

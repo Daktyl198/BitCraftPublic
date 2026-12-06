@@ -18,4 +18,13 @@ namespace BitCraft
             OnDepleteAnimationDone?.Invoke();
         }
     }
+
+    /// <summary>
+    /// Lightweight IEntity proxy attached to instanced feature collider roots so
+    /// HexCoordinates.FromCollider resolves multi-tile resources without spawning the visual model.
+    /// </summary>
+    public sealed class FeatureProxyEntity : MonoBehaviour, IEntity
+    {
+        public ulong EntityId { get; set; }
+    }
 }

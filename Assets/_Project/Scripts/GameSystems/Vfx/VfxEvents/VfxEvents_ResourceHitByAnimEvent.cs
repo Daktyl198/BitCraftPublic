@@ -30,6 +30,13 @@ namespace BitCraft.VFX
             if (!vem.Players.TryGetValue(playerEntityId, out var player))
                 return;
 
+            if (vem.ResourcesByEntityId.TryGetValue(state.Target.Value, out var hitFeature)
+                && !hitFeature.HasModelInstance
+                && hitFeature.PrefabHasVfxSource())
+            {
+                hitFeature.EnsureModel();
+            }
+
             var key = new ResourceHitByAnimEventKey
             {
                 AnimEventName = animEvent,

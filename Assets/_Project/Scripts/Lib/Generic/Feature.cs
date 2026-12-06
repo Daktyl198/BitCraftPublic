@@ -1,5 +1,7 @@
 ﻿using System.Collections.Generic;
 using BitCraft;
+using BitCraft.Tools;
+using BitCraft.VFX;
 using UnityEngine;
 using Object = UnityEngine.Object;
 using System.Collections;
@@ -8,13 +10,16 @@ using System.Linq;
 
 public class Feature : IOutline
 {
+    public bool HasModelInstance => _model != null;
+    public bool IsGpuInstanced => ResourceInstanceRenderer.IsHandleLive(_instanceHandle);
+
     public FeatureEntity FeatureEntity
     {
         get
         {
             if (_model == null)
             {
-                CreateModelInstance();
+                PromoteImplicitly();
             }
 
             return _featureEntity;
@@ -51,11 +56,75 @@ public class Feature : IOutline
         {
             if (_model == null)
             {
-                CreateModelInstance();
+                PromoteImplicitly();
             }
 
             return _model;
         }
+    }
+
+    /// <summary>
+    /// Explicitly promotes an instanced feature into a pooled GameObject (e.g., on harvest hit or depletion).
+    /// Removes the GPU instance slot first and synchronously initializes any VFXSource behaviours on the model.
+    /// </summary>
+    public GameObject EnsureModel()
+    {
+        if (_model != null)
+        {
+            return _model;
+        }
+
+        var wasInstanced = _instanceHandle.IsValid;
+        if (wasInstanced)
+        {
+            ResourceInstanceRenderer.Remove(ref _instanceHandle);
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            ResourceInstanceRenderer.RecordExplicitPromotion();
+#endif
+        }
+
+        CreateModelInstance();
+
+        if (wasInstanced && _model != null && PrefabHasVfxSource())
+        {
+            var vfxSources = _model.GetComponentsInChildren<VFXSource>(true);
+            for (var i = 0; i < vfxSources.Length; i++)
+            {
+                if (vfxSources[i] != null && vfxSources[i].enabled)
+                {
+                    vfxSources[i].EnsureInitialized();
+                }
+            }
+        }
+
+        return _model;
+    }
+
+    public bool PrefabHasVfxSource()
+    {
+        if (ModelPrefab == null)
+        {
+            return false;
+        }
+
+        if (!PrefabHasVfxSourceCache.TryGetValue(ModelPrefab, out var hasVfx))
+        {
+            hasVfx = ModelPrefab.GetComponentInChildren<VFXSource>(true) != null;
+            PrefabHasVfxSourceCache[ModelPrefab] = hasVfx;
+        }
+
+        return hasVfx;
+    }
+
+    private void PromoteImplicitly()
+    {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+        if (_instanceHandle.IsValid)
+        {
+            ResourceInstanceRenderer.RecordAccidentalPromotion(ModelPrefab != null ? ModelPrefab.name : "<null>");
+        }
+#endif
+        EnsureModel();
     }
 
     public CombatCanvas CombatCanvas
@@ -147,6 +216,7 @@ public class Feature : IOutline
     private readonly LightweightTransform _rootTransform;
     private readonly LightweightTransform _modelTransform;
     private List<Collider> _instancedColliders;
+    private ResourceInstanceRenderer.InstanceHandle _instanceHandle;
 
     private bool _isDespawning;
 
@@ -164,17 +234,30 @@ public class Feature : IOutline
     {
         SetRootPosition(rootPosition);
         ModelPrefab = prefab;
-        CreateModelInstance();
 
-        // Apply random height from the prefab - this also needs to affect instances
-        // TODO: Allow randomizers to affect specific children of the hierarchy, not just the root
-        var randomizer = ModelPrefab.GetComponentInChildren<RandomizeResourceScale>();
+        // Apply random scale from the prefab to _modelTransform so instanced and promoted models match identically.
+        var randomizer = GetPrefabRandomizerScale(ModelPrefab);
         if (randomizer != null)
         {
             randomizer.ApplyRandom(rootPosition, _modelTransform);
         }
 
-        // if its not instanced, call the water level script on the instanced prefab
+        if (gpuInstance && ResourceInstanceRenderer.IsEligible(ModelPrefab))
+        {
+            _instanceHandle = ResourceInstanceRenderer.Add(ModelPrefab, GetModelTransform());
+            if (_instanceHandle.IsValid)
+            {
+                if (spawnColliders)
+                {
+                    SpawnColliders();
+                }
+
+                return;
+            }
+        }
+
+        CreateModelInstance();
+
         if (_model != null)
         {
             foreach (var waterLevel in _model.GetComponentsInChildren<PlaceAtWaterLevel>())
@@ -183,31 +266,41 @@ public class Feature : IOutline
                 _isWaterFeature = true;
             }
         }
-        else
-        {
-            var waterLevel = ModelPrefab.GetComponentInChildren<PlaceAtWaterLevel>();
-            if (waterLevel != null)
-            {
-                waterLevel.Apply(this);
-                _modelTransform.localPosition.y = waterLevel.transform.localPosition.y - _modelTransform.Parent.localPosition.y;
-                _isWaterFeature = true;
-            }
-        }
-
     }
 
     void SpawnColliders()
     {
-        var colliders = ModelPrefab.GetComponentsInChildren<CapsuleCollider>(true);
-        _instancedColliders = new List<Collider>(colliders.Length);
-        foreach (var collider in colliders)
+        if (ModelPrefab == null)
         {
-            // Small issue: We want to skip grass colliders, so find them and skip them
-            var checkTransform = collider.transform.parent;
+            return;
+        }
+
+        var colliders = ModelPrefab.GetComponentsInChildren<Collider>(true);
+        if (colliders == null || colliders.Length == 0)
+        {
+            return;
+        }
+
+        var prefabRoot = ModelPrefab.transform;
+        var rootWorldToLocal = prefabRoot.worldToLocalMatrix;
+        var modelMatrix = Matrix4x4.TRS(
+            _modelTransform.localPosition,
+            _modelTransform.localRotation * prefabRoot.localRotation,
+            Vector3.Scale(_modelTransform.localScale, prefabRoot.localScale));
+
+        for (var i = 0; i < colliders.Length; i++)
+        {
+            var src = colliders[i];
+            if (src == null || !src.enabled || src.isTrigger || !TerrainInstanceRenderer.IsActiveBelowRoot(src.transform, prefabRoot))
+            {
+                continue;
+            }
+
+            // Skip [Gg]rass colliders (matches original behavior).
+            var checkTransform = src.transform.parent;
             var grass = false;
             while (checkTransform != null)
             {
-                // we want to skip [Gg]rass colliders
                 if (checkTransform.name.Contains("rass"))
                 {
                     grass = true;
@@ -222,21 +315,79 @@ public class Feature : IOutline
                 continue;
             }
 
+            if (!(src is CapsuleCollider || src is BoxCollider || src is SphereCollider || src is MeshCollider))
+            {
+                continue;
+            }
+
             CreateRootInstance();
-            var copyTransform = collider.transform;
-            var newColliderGO = new GameObject("CapsuleCollider");
-            newColliderGO.transform.parent = _root.transform;
-            newColliderGO.transform.localPosition = copyTransform.localPosition;
-            newColliderGO.transform.localRotation = copyTransform.localRotation;
-            newColliderGO.transform.localScale = copyTransform.localScale;
-            newColliderGO.layer = collider.gameObject.layer;
-            var newCollider = newColliderGO.AddComponent<CapsuleCollider>();
-            newCollider.center = collider.center;
-            newCollider.direction = collider.direction;
-            newCollider.height = collider.height;
-            newCollider.radius = collider.radius;
-            newCollider.sharedMaterial = collider.sharedMaterial;
-            _instancedColliders.Add(newCollider);
+
+            if (_instancedColliders == null)
+            {
+                _instancedColliders = new List<Collider>(colliders.Length);
+            }
+
+            var relMatrix = modelMatrix * rootWorldToLocal * src.transform.localToWorldMatrix;
+            var newColliderGo = new GameObject("ProxyCollider");
+            newColliderGo.transform.SetParent(_root.transform, false);
+            if (relMatrix.ValidTRS())
+            {
+                newColliderGo.transform.localPosition = relMatrix.GetColumn(3);
+                newColliderGo.transform.localRotation = relMatrix.rotation;
+                newColliderGo.transform.localScale = relMatrix.lossyScale;
+            }
+            else
+            {
+                newColliderGo.transform.localPosition = src.transform.localPosition;
+                newColliderGo.transform.localRotation = src.transform.localRotation;
+                newColliderGo.transform.localScale = Vector3.Scale(_modelTransform.localScale, src.transform.localScale);
+            }
+            newColliderGo.layer = src.gameObject.layer;
+            var proxyEntity = newColliderGo.AddComponent<FeatureProxyEntity>();
+            proxyEntity.EntityId = EntityId;
+
+            Collider copy = null;
+            if (src is CapsuleCollider cap)
+            {
+                var c = newColliderGo.AddComponent<CapsuleCollider>();
+                c.center = cap.center;
+                c.direction = cap.direction;
+                c.height = cap.height;
+                c.radius = cap.radius;
+                copy = c;
+            }
+            else if (src is BoxCollider box)
+            {
+                var b = newColliderGo.AddComponent<BoxCollider>();
+                b.center = box.center;
+                b.size = box.size;
+                copy = b;
+            }
+            else if (src is SphereCollider sph)
+            {
+                var s = newColliderGo.AddComponent<SphereCollider>();
+                s.center = sph.center;
+                s.radius = sph.radius;
+                copy = s;
+            }
+            else if (src is MeshCollider meshCol && meshCol.sharedMesh != null)
+            {
+                var m = newColliderGo.AddComponent<MeshCollider>();
+                m.sharedMesh = meshCol.sharedMesh;
+                m.convex = meshCol.convex;
+                m.cookingOptions = meshCol.cookingOptions;
+                copy = m;
+            }
+
+            if (copy != null)
+            {
+                copy.sharedMaterial = src.sharedMaterial;
+                _instancedColliders.Add(copy);
+            }
+            else
+            {
+                Object.Destroy(newColliderGo);
+            }
         }
     }
 
@@ -298,7 +449,10 @@ public class Feature : IOutline
         {
             foreach (var collider in _instancedColliders)
             {
-                Object.Destroy(collider.gameObject);
+                if (collider != null)
+                {
+                    Object.Destroy(collider.gameObject);
+                }
             }
             _instancedColliders = null;
         }
@@ -306,6 +460,12 @@ public class Feature : IOutline
 
     public void DestroyFeature(bool dontReturnToPool = false)
     {
+        if (_instanceHandle.IsValid)
+        {
+            ResourceInstanceRenderer.Remove(ref _instanceHandle);
+        }
+
+        DestroyColliders();
         LightweightTransform.Release(_rootTransform);
         if (_combatCanvas != null)
         {
@@ -389,6 +549,10 @@ public class Feature : IOutline
             _root.transform.localPosition = position;
         }
 
+        if (_instanceHandle.IsValid)
+        {
+            ResourceInstanceRenderer.UpdateTransform(_instanceHandle, GetModelTransform());
+        }
     }
 
     public void SetRootRotation(Quaternion rotation)
@@ -399,6 +563,10 @@ public class Feature : IOutline
             _root.transform.localRotation = rotation;
         }
 
+        if (_instanceHandle.IsValid)
+        {
+            ResourceInstanceRenderer.UpdateTransform(_instanceHandle, GetModelTransform());
+        }
     }
 
     public Matrix4x4 GetModelTransform()
@@ -463,6 +631,8 @@ public class Feature : IOutline
     private static Dictionary<GameObject, PrefabPoolInstance> PrefabPools = new Dictionary<GameObject, PrefabPoolInstance>(128);
     private static readonly Dictionary<GameObject, bool> PrefabHasRandomizerCache = new Dictionary<GameObject, bool>(128);
     private static readonly Dictionary<GameObject, bool> PrefabHasDeadLodCache = new Dictionary<GameObject, bool>(128);
+    private static readonly Dictionary<GameObject, bool> PrefabHasVfxSourceCache = new Dictionary<GameObject, bool>(128);
+    private static readonly Dictionary<GameObject, RandomizeResourceScale> PrefabRandomScaleCache = new Dictionary<GameObject, RandomizeResourceScale>(128);
     private static int ObjectsInPool;
     private static Transform _PoolRootTransform;
     private static Transform PoolRootTransform
@@ -494,6 +664,22 @@ public class Feature : IOutline
         var instance = GameObject.Instantiate(prefab);
         StripDeadImpostorLods(prefab, instance);
         return instance;
+    }
+
+    private static RandomizeResourceScale GetPrefabRandomizerScale(GameObject prefab)
+    {
+        if (prefab == null)
+        {
+            return null;
+        }
+
+        if (!PrefabRandomScaleCache.TryGetValue(prefab, out var randomizer))
+        {
+            randomizer = prefab.GetComponentInChildren<RandomizeResourceScale>(true);
+            PrefabRandomScaleCache[prefab] = randomizer;
+        }
+
+        return randomizer;
     }
 
     private static bool PrefabHasRandomizer(GameObject prefab)
@@ -709,36 +895,42 @@ public class Feature : IOutline
 
     private void ReturnObjectsToPool()
     {
-        if (RootPool.Count < MAX_ROOT_OBJECTS_IN_POOL)
+        if (_root != null)
         {
-            RootPool.Push(_root);
-            _root.transform.parent = PoolRootTransform;
+            if (RootPool.Count < MAX_ROOT_OBJECTS_IN_POOL)
+            {
+                RootPool.Push(_root);
+                _root.transform.parent = PoolRootTransform;
+            }
+            else
+            {
+                GameObject.Destroy(_root);
+            }
+            _root = null;
         }
-        else
-        {
-            GameObject.Destroy(_root);
-        }
-        _root = null;
 
-        if (!PrefabPools.TryGetValue(ModelPrefab, out var pool))
+        if (_model != null)
         {
-            pool = new PrefabPoolInstance();
-            pool.Pool = new Stack<GameObject>(32);
-            PrefabPools.Add(ModelPrefab, pool);
+            if (!PrefabPools.TryGetValue(ModelPrefab, out var pool))
+            {
+                pool = new PrefabPoolInstance();
+                pool.Pool = new Stack<GameObject>(32);
+                PrefabPools.Add(ModelPrefab, pool);
+            }
+            if (pool.Pool.Count < MAX_INSTANCES_OF_OBJECT_IN_POOL)
+            {
+                DestroyColliders();
+                pool.Pool.Push(_model);
+                _model.transform.localScale = _originalScale;
+                _model.transform.parent = PoolRootTransform;
+                ObjectsInPool++;
+            }
+            else
+            {
+                GameObject.Destroy(_model);
+            }
+            _model = null;
         }
-        if (pool.Pool.Count < MAX_INSTANCES_OF_OBJECT_IN_POOL)
-        {
-            DestroyColliders();
-            pool.Pool.Push(Model);
-            Model.transform.localScale = _originalScale;
-            Model.transform.parent = PoolRootTransform;
-            ObjectsInPool++;
-        }
-        else
-        {
-            GameObject.Destroy(Model);
-        }
-        _model = null;
 
         if (ObjectsInPool > MAX_TOTAL_OBJECTS_IN_POOL)
         {
@@ -748,14 +940,14 @@ public class Feature : IOutline
             for (int i = 0; i < oldestAccessedObjects.Count; i++)
             {
                 var prefab = oldestAccessedObjects[i].Key;
-                pool = PrefabPools[prefab];
+                var evictPool = PrefabPools[prefab];
                 PrefabPools.Remove(prefab);
-                foreach (var go in pool.Pool)
+                foreach (var go in evictPool.Pool)
                 {
                     GameObject.Destroy(go);
                 }
-                ObjectsInPool -= pool.Pool.Count;
-                pool.Pool.Clear();
+                ObjectsInPool -= evictPool.Pool.Count;
+                evictPool.Pool.Clear();
                 if (ObjectsInPool < MAX_TOTAL_OBJECTS_IN_POOL)
                 {
                     break;
@@ -811,6 +1003,9 @@ public class Feature : IOutline
         PrefabPools.Clear();
         PrefabHasRandomizerCache.Clear();
         PrefabHasDeadLodCache.Clear();
+        PrefabHasVfxSourceCache.Clear();
+        PrefabRandomScaleCache.Clear();
+        ResourceInstanceRenderer.ClearAll();
         ObjectsInPool = 0;
 
         if (_PoolRootTransform != null)
