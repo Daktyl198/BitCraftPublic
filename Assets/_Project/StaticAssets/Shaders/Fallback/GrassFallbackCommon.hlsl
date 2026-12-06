@@ -22,16 +22,36 @@ float Hash13(float3 p)
     return frac((p.x + p.y) * p.z);
 }
 
-// Simple ambient sway. The vertex colour's red channel masks bending (0 at the root, 1 at the tip).
-float3 ApplyWind(float3 positionWS, float mask)
+float ComputeObjectRand()
 {
-    float3 objectPos = TransformObjectToWorld(float3(0, 0, 0));
-    float objectRand = Hash13(floor(objectPos * 10)) * _WindObjectRand;
-    float vertexRand = Hash13(positionWS * 7.3) * _WindVertexRand * 0.25;
-    float phase = _Time.y * _WindSpeed + objectRand * 6.2831 + vertexRand + dot(positionWS.xz, float2(0.13, 0.17));
-    float sway = sin(phase) * (1 - _WindSwinging) + sin(phase * 2.3) * _WindSwinging;
-    float3 dir = normalize(float3(_WindDirection.x, 0, _WindDirection.z) + float3(1e-4, 0, 0));
-    return positionWS + dir * sway * _WindAmbientStrength * mask * 0.5;
+    float3 objectPos = TransformObjectToWorld(float3(0.0, 0.0, 0.0));
+    return Hash13(floor(objectPos * 10.0));
+}
+
+float2 GetWindDirXZ()
+{
+    float2 wd = _WindDirection.xz;
+    float lenSq = dot(wd, wd);
+    return (lenSq > 1e-6) ? (wd * rsqrt(lenSq)) : float2(1.0, 0.0);
+}
+
+// Simple ambient sway. The vertex colour's red channel masks bending (0 at the root, 1 at the tip).
+// Used identically across all four passes so shadows and depth stay in phase with rendered foliage;
+// early-outs on root vertices or non-wind materials.
+float3 ApplyWind(float3 positionWS, float mask, float objectRand)
+{
+    if (_WindAmbientStrength <= 0.001h || mask <= 0.001)
+    {
+        return positionWS;
+    }
+
+    float vertexRand = Hash13(positionWS * 7.3) * (float)_WindVertexRand * 0.25;
+    float phase = _Time.y * (float)_WindSpeed + objectRand * (float)_WindObjectRand * 6.2831 + vertexRand + dot(positionWS.xz, float2(0.13, 0.17));
+    float swing = (float)_WindSwinging;
+    float sway = sin(phase) * (1.0 - swing) + sin(phase * 2.3) * swing;
+    float2 dirXZ = GetWindDirXZ();
+    positionWS.xz += dirXZ * (sway * (float)_WindAmbientStrength * mask * 0.5);
+    return positionWS;
 }
 
 half SampleGrassAlpha(float2 uv)
